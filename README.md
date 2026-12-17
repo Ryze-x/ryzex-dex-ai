@@ -8,13 +8,13 @@
 
 A fast, single-binary native desktop app for Windows built in Rust. Connect any live Roblox session over a local loopback bridge, inspect the full DataModel tree and properties in real time, and let an agentic AI with 15 built-in Roblox tools analyze, plan, and run Luau scripts alongside you.
 
-<a href="https://github.com/ZixRead/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe"><img src="assets/button-download.svg" alt="Download ryzex-dex-ai.exe for Windows" width="262"></a>
+<a href="https://github.com/Ryze-x/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe"><img src="assets/button-download.svg" alt="Download ryzex-dex-ai.exe for Windows" width="262"></a>
 
-<sub>Windows 10 / 11 · [Release notes](https://github.com/ZixRead/ryzex-dex-ai/releases/latest) · [ภาษาไทย](README.th.md)</sub>
+<sub>Windows 10 / 11 · [Release notes](https://github.com/Ryze-x/ryzex-dex-ai/releases/latest) · [ภาษาไทย](README.th.md)</sub>
 
-[![Release](https://img.shields.io/github/v/release/ZixRead/ryzex-dex-ai?label=download&color=6366F1)](https://github.com/ZixRead/ryzex-dex-ai/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Ryze-x/ryzex-dex-ai?label=download&color=6366F1)](https://github.com/Ryze-x/ryzex-dex-ai/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34D399)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/ZixRead/ryzex-dex-ai?color=FBBF24)](https://github.com/ZixRead/ryzex-dex-ai/stargazers)
+[![Stars](https://img.shields.io/github/stars/Ryze-x/ryzex-dex-ai?color=FBBF24)](https://github.com/Ryze-x/ryzex-dex-ai/stargazers)
 ![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-38BDF8)
 ![Rust + React 19](https://img.shields.io/badge/Rust%20%2B%20React%2019-Native%20WebView2-818CF8)
 
@@ -24,7 +24,7 @@ A fast, single-binary native desktop app for Windows built in Rust. Connect any 
 
 **Inspect live. Plan cleanly. Ship working Luau without guesswork.**
 
-<a href="https://github.com/ZixRead/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe"><img src="assets/button-download.svg" alt="Download ryzex-dex-ai.exe for Windows" width="262"></a>
+<a href="https://github.com/Ryze-x/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe"><img src="assets/button-download.svg" alt="Download ryzex-dex-ai.exe for Windows" width="262"></a>
 
 </div>
 
@@ -43,7 +43,7 @@ Writing Roblox Luau scripts with a generic AI chat usually means copying instanc
 
 ## Get started
 
-1. [**Download `ryzex-dex-ai.exe`**](https://github.com/ZixRead/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe) (or [build it yourself](#build-it-yourself)) and launch it.
+1. [**Download `ryzex-dex-ai.exe`**](https://github.com/Ryze-x/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe) (or [build it yourself](#build-it-yourself)) and launch it.
 2. Add an AI provider in **Settings → AI Providers** (or use **OpenCode** automatically if installed on your PC).
 3. Copy the one-line Connector snippet from the top of your chat (or download the Roblox Studio Plugin `.lua`) and run it in Roblox. Your live **DEX Explorer** populates automatically — start asking the AI right away.
 
@@ -153,4 +153,4 @@ Yes. On first startup, `ryzex-dex-ai.exe` checks `%LOCALAPPDATA%\roblox-dex-ai\r
 
 ## License
 
-[MIT](LICENSE) © 2026 [ZixRead](https://github.com/ZixRead)
+[MIT](LICENSE) © 2026 [Ryze-x](https://github.com/Ryze-x)

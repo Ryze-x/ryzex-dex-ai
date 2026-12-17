@@ -8,13 +8,13 @@
 
 แอปเดสก์ท็อปไฟล์เดียวสำหรับ Windows ที่เชื่อม Roblox DataModel แบบเรียลไทม์ผ่าน Local Rust Bridge ดูโครงสร้าง **DEX Explorer** + **Properties** สดๆ พร้อม AI Agent ที่มีเครื่องมือตรวจเกมในตัว 15 ตัว วางแผนเป็นขั้นตอน เขียนและกดรันโค้ด Luau ได้ทันที
 
-<a href="https://github.com/ZixRead/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe"><img src="assets/button-download.svg" alt="ดาวน์โหลด ryzex-dex-ai.exe สำหรับ Windows" width="262"></a>
+<a href="https://github.com/Ryze-x/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe"><img src="assets/button-download.svg" alt="ดาวน์โหลด ryzex-dex-ai.exe สำหรับ Windows" width="262"></a>
 
-<sub>Windows 10 / 11 · [บันทึกการอัปเดต](https://github.com/ZixRead/ryzex-dex-ai/releases/latest) · [English](README.md)</sub>
+<sub>Windows 10 / 11 · [บันทึกการอัปเดต](https://github.com/Ryze-x/ryzex-dex-ai/releases/latest) · [English](README.md)</sub>
 
-[![Release](https://img.shields.io/github/v/release/ZixRead/ryzex-dex-ai?label=download&color=6366F1)](https://github.com/ZixRead/ryzex-dex-ai/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Ryze-x/ryzex-dex-ai?label=download&color=6366F1)](https://github.com/Ryze-x/ryzex-dex-ai/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34D399)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/ZixRead/ryzex-dex-ai?color=FBBF24)](https://github.com/ZixRead/ryzex-dex-ai/stargazers)
+[![Stars](https://img.shields.io/github/stars/Ryze-x/ryzex-dex-ai?color=FBBF24)](https://github.com/Ryze-x/ryzex-dex-ai/stargazers)
 ![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-38BDF8)
 ![Rust + React 19](https://img.shields.io/badge/Rust%20%2B%20React%2019-Native%20WebView2-818CF8)
 
@@ -24,7 +24,7 @@
 
 **เช็คจากเกมจริง วางแผนชัดเจน จบงานเป็นโค้ด Luau ที่รันได้จริงโดยไม่ต้องเดา**
 
-<a href="https://github.com/ZixRead/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe"><img src="assets/button-download.svg" alt="ดาวน์โหลด ryzex-dex-ai.exe สำหรับ Windows" width="262"></a>
+<a href="https://github.com/Ryze-x/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe"><img src="assets/button-download.svg" alt="ดาวน์โหลด ryzex-dex-ai.exe สำหรับ Windows" width="262"></a>
 
 </div>
 
@@ -43,7 +43,7 @@
 
 ## เริ่มต้นใช้งาน
 
-1. [**ดาวน์โหลด `ryzex-dex-ai.exe`**](https://github.com/ZixRead/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe) (หรือ [บิลด์เองจากซอร์สโค้ด](#วิธีบิลด์และรันเอง)) แล้วเปิดโปรแกรม
+1. [**ดาวน์โหลด `ryzex-dex-ai.exe`**](https://github.com/Ryze-x/ryzex-dex-ai/releases/latest/download/ryzex-dex-ai.exe) (หรือ [บิลด์เองจากซอร์สโค้ด](#วิธีบิลด์และรันเอง)) แล้วเปิดโปรแกรม
 2. เพิ่ม API Key ของค่าย AI ที่ใช้ใน **ตั้งค่า → ผู้ให้บริการ AI** (หรือใช้ **OpenCode** ที่มีในเครื่องได้เลย)
 3. คัดลอกสคริปต์ Connector ด้านบนของแชท (หรือดาวน์โหลดปลั๊กอิน Roblox Studio `.lua`) ไปรันใน Roblox — แถบ **DEX Explorer** ด้านขวาจะสแกนข้อมูลเกมเข้ามาอัตโนมัติ แล้วสั่งงาน AI ได้ทันที
 
@@ -139,4 +139,4 @@ cargo test
 
 ## สัญญาอนุญาต
 
-[MIT](LICENSE) © 2026 [ZixRead](https://github.com/ZixRead)
+[MIT](LICENSE) © 2026 [Ryze-x](https://github.com/Ryze-x)
