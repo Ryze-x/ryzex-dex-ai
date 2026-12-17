@@ -2791,39 +2791,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "roblox-dex-ai"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "chrono",
- "clap",
- "dirs 6.0.0",
- "futures-util",
- "hex",
- "mime_guess",
- "open",
- "rand 0.9.5",
- "reqwest",
- "rfd",
- "rusqlite",
- "rust-embed",
- "serde",
- "serde_json",
- "tao",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "wry",
-]
-
-[[package]]
 name = "rusqlite"
 version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2946,6 +2913,39 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "ryzex-dex-ai"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "dirs 6.0.0",
+ "futures-util",
+ "hex",
+ "mime_guess",
+ "open",
+ "rand 0.9.5",
+ "reqwest",
+ "rfd",
+ "rusqlite",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "tao",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "wry",
+]
 
 [[package]]
 name = "same-file"

@@ -75,8 +75,8 @@ export function ConnectionCard({
       a.href = url;
       a.download =
         tab === 'loader'
-          ? `RobloxDexConnector_${chat.session_code}.lua`
-          : `RobloxDexStudioPlugin_${chat.session_code}.lua`;
+          ? `RyzexDexConnector_${chat.session_code}.lua`
+          : `RyzexDexStudioPlugin_${chat.session_code}.lua`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -337,8 +337,8 @@ export function ConnectionCard({
                   language="lua"
                   filename={
                     scriptTab === 'loader'
-                      ? `RobloxDexConnector_${chat.session_code}.lua`
-                      : `RobloxDexStudioPlugin_${chat.session_code}.lua`
+                      ? `RyzexDexConnector_${chat.session_code}.lua`
+                      : `RyzexDexStudioPlugin_${chat.session_code}.lua`
                   }
                 />
               )}

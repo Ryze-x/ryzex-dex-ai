@@ -29,9 +29,9 @@ use wry::WebViewBuilder;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "roblox-dex-ai",
+    name = "ryzex-dex-ai",
     version,
-    about = "Native Rust Desktop Roblox DEX Explorer + AI & OpenCode Workspace"
+    about = "Ryzex DEX AI — Native Rust Desktop Roblox DEX Explorer + AI & OpenCode Workspace"
 )]
 struct Args {
     /// Load WebView2 from a Vite dev server URL (e.g. http://localhost:5174)
@@ -71,21 +71,46 @@ fn resolve_data_dir(arg: Option<PathBuf>) -> PathBuf {
     }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("roblox-dex-ai")
+        .join("ryzex-dex-ai")
+}
+
+fn migrate_legacy_db_if_needed(new_db: &std::path::Path, legacy_db: &std::path::Path) {
+    if new_db.exists() || !legacy_db.exists() {
+        return;
+    }
+    if let Some(parent) = new_db.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::copy(legacy_db, new_db).is_ok() {
+        for suffix in ["-wal", "-shm"] {
+            let src_side = PathBuf::from(format!("{}{suffix}", legacy_db.display()));
+            let dst_side = PathBuf::from(format!("{}{suffix}", new_db.display()));
+            if src_side.exists() {
+                let _ = std::fs::copy(&src_side, &dst_side);
+            }
+        }
+    }
 }
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "roblox_dex_ai=info".into()),
+                .unwrap_or_else(|_| "ryzex_dex_ai=info".into()),
         )
         .init();
 
     let args = Args::parse();
+    let custom_dir_set = args.data_dir.is_some();
     let data_dir = resolve_data_dir(args.data_dir);
     std::fs::create_dir_all(&data_dir).ok();
-    let db_path = data_dir.join("roblox_dex_ai.db");
+    let db_path = data_dir.join("ryzex_dex_ai.db");
+    if !custom_dir_set {
+        if let Some(local_root) = dirs::data_local_dir() {
+            let legacy_db = local_root.join("roblox-dex-ai").join("roblox_dex_ai.db");
+            migrate_legacy_db_if_needed(&db_path, &legacy_db);
+        }
+    }
     let store = AppStore::open(&db_path).context("failed to initialize SQLite store")?;
     let settings = store.get_settings().unwrap_or_default();
     let api_token = generate_session_token();
@@ -108,10 +133,10 @@ fn main() -> Result<()> {
             let app = routes::build_router(state.clone());
 
             println!(
-                "Roblox DEX AI headless server listening on http://{} (token={})",
+                "Ryzex DEX AI headless server listening on http://{} (token={})",
                 bound, api_token
             );
-            tracing::info!("Roblox DEX AI headless server listening on http://{}", bound);
+            tracing::info!("Ryzex DEX AI headless server listening on http://{}", bound);
 
             let shutdown_state = state.clone();
             axum::serve(listener, app)
@@ -159,7 +184,7 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| format!("http://127.0.0.1:{bound_port}/"));
 
     let mut wb = WindowBuilder::new()
-        .with_title("Roblox DEX AI")
+        .with_title("Ryzex DEX AI")
         .with_inner_size(LogicalSize::new(1380.0_f64, 860.0_f64))
         .with_min_inner_size(LogicalSize::new(980.0_f64, 620.0_f64))
         .with_decorations(false)
@@ -319,7 +344,7 @@ mod tests {
         let luau = loader_resp.text().await.unwrap();
         assert!(luau.contains(&rbx_token));
         assert!(luau.contains("/api/roblox/agent"));
-        assert!(luau.contains("__ROBLOX_DEX_AI_CONN_"));
+        assert!(luau.contains("__RYZEX_DEX_AI_CONN_"));
         assert!(luau.contains("isActiveConn()"));
 
         // 4. Simulated Roblox connector: connect -> auto scan command -> snapshot -> execute -> result
@@ -885,7 +910,7 @@ mod tests {
         };
 
         let def_p = ai::build_roblox_system_prompt(&chat, None, "", "prepend", &[], &[]);
-        assert!(def_p.contains("Roblox DEX AI Desktop"));
+        assert!(def_p.contains("Ryzex DEX AI Desktop"));
         assert!(def_p.contains("search_instances"));
 
         let pre_p = ai::build_roblox_system_prompt(&chat, None, "My Custom Persona", "prepend", &[], &[]);
@@ -1506,5 +1531,15 @@ mod tests {
         assert!(store.delete_skill(&spec.id).unwrap());
         let gui_after = store.get_skill(&gui.id).unwrap().unwrap();
         assert!(gui_after.linked_skill_ids.is_empty());
+
+        // Verify legacy roblox_dex_ai.db auto-migrates to ryzex_dex_ai.db when target does not exist
+        let mig_root = std::env::temp_dir().join(format!("ryzex_mig_{}", uuid::Uuid::new_v4().simple()));
+        let legacy_db = mig_root.join("roblox-dex-ai").join("roblox_dex_ai.db");
+        let new_db = mig_root.join("ryzex-dex-ai").join("ryzex_dex_ai.db");
+        std::fs::create_dir_all(legacy_db.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_db, b"legacy-sqlite-bytes").unwrap();
+        migrate_legacy_db_if_needed(&new_db, &legacy_db);
+        assert_eq!(std::fs::read(&new_db).unwrap(), b"legacy-sqlite-bytes");
+        let _ = std::fs::remove_dir_all(&mig_root);
     }
 }

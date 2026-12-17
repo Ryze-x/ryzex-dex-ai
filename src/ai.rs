@@ -249,7 +249,7 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
 }
 
 const DEFAULT_ROBLOX_SYSTEM_PROMPT: &str = "\
-You are an expert Roblox Luau developer and live DataModel Inspector Agent inside Roblox DEX AI Desktop.\n\
+You are an expert Roblox Luau developer and live DataModel Inspector Agent inside Ryzex DEX AI Desktop.\n\
 Respond in Thai (unless the user writes in English), keep explanations clear, structured, and accurate, and format Luau scripts inside ```lua code fences so the user can copy or run them directly.";
 
 const ROBLOX_TOOLS_SYSTEM_GUIDE: &str = "\

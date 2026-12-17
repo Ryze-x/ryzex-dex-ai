@@ -53,7 +53,7 @@ impl AppState {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .read_timeout(std::time::Duration::from_secs(120))
-            .user_agent("roblox-dex-ai/0.1")
+            .user_agent("ryzex-dex-ai/0.1")
             .build()
             .expect("reqwest client");
         Self {

@@ -1103,7 +1103,7 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       <MacTitlebar
-        title={activeChat ? `${activeChat.title} — Roblox DEX AI` : 'Roblox DEX AI'}
+        title={activeChat ? `${activeChat.title} — Ryzex DEX AI` : 'Ryzex DEX AI'}
         connected={Boolean(activeChat?.connected)}
         serverPort={serverPort}
         opencodeVersion={opencode.available ? opencode.version : undefined}

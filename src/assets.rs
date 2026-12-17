@@ -18,7 +18,7 @@ const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="app-token" content="__APP_TOKEN__" />
-    <title>Roblox DEX AI</title>
+    <title>Ryzex DEX AI</title>
     <style>
       body { margin: 0; font-family: system-ui, sans-serif; background: #0f1012; color: #f3f4f6; display: grid; place-items: center; min-height: 100vh; }
       .card { background: #16181d; border: 1px solid rgba(255,255,255,0.08); border-radius: 16px; padding: 28px 32px; max-width: 480px; text-align: center; }
@@ -29,8 +29,8 @@ const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
   </head>
   <body>
     <div class="card">
-      <h1>Roblox DEX AI Backend Ready</h1>
-      <p>Embedded frontend bundle (<code>web/dist</code>) has not been built yet. Run <code>npm run build</code> in <code>web</code> and rebuild <code>roblox-dex-ai</code>.</p>
+      <h1>Ryzex DEX AI Backend Ready</h1>
+      <p>Embedded frontend bundle (<code>web/dist</code>) has not been built yet. Run <code>npm run build</code> in <code>web</code> and rebuild <code>ryzex-dex-ai</code>.</p>
     </div>
   </body>
 </html>"#;

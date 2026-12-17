@@ -302,7 +302,7 @@ where
     }
     if settings.include_snapshot_in_prompt {
         let mut ctx_text = String::new();
-        ctx_text.push_str("# Roblox DEX Runtime Context\n");
+        ctx_text.push_str("# Ryzex DEX AI Runtime Context\n");
         if let Some(ref g) = chat.game {
             ctx_text.push_str(&format!(
                 "- Game: {} (PlaceId: {}, GameId: {}, Creator: {})\n",
@@ -402,7 +402,7 @@ where
     }
 
     let final_prompt = format!(
-        "[Roblox DEX AI Workspace] ตอบเป็นภาษาไทย (หรือภาษาเดียวกับผู้ใช้) หากมีโค้ด Luau ให้ครอบด้วย ```lua\n\n{}",
+        "[Ryzex DEX AI Workspace] ตอบเป็นภาษาไทย (หรือภาษาเดียวกับผู้ใช้) หากมีโค้ด Luau ให้ครอบด้วย ```lua\n\n{}",
         user_prompt
     );
     // Stop variadic `-f` flag from swallowing the positional prompt as a file path

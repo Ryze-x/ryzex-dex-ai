@@ -1,4 +1,4 @@
-# Roblox DEX AI — Native Rust Desktop Studio
+# Ryzex DEX AI — Native Rust Desktop Studio
 
 โปรแกรม Desktop ภาษา **Rust (`tao` + `wry` WebView2 + `axum` + `rusqlite` + `rust-embed`)** ที่ใช้ระบบ GUI/Design System แบบ `ryzex-desktop` และเลย์เอาต์ 3 คอลัมน์แบบ 1:1 สำหรับ:
 - เชื่อมต่อกับ Roblox DataModel แบบเรียลไทม์ผ่าน Local Rust HTTP Bridge
@@ -13,7 +13,7 @@
 
 ```text
 +-----------------------------------------------------------------------+
-|  Roblox DEX AI Native Desktop App (roblox-dex-ai.exe)                 |
+|  Ryzex DEX AI Native Desktop App (ryzex-dex-ai.exe)                   |
 |                                                                       |
 |  [Native Window: tao + wry WebView2]                                  |
 |    └── React 19 + Tailwind v4 + Noto Sans Thai + Google Sans Code     |
@@ -31,8 +31,8 @@
 |                    POST /api/roblox/agent (connect/poll/heartbeat/    |
 |                                            snapshot/result)           |
 |                             │                                         |
-|  [SQLite Store: %LOCALAPPDATA%\roblox-dex-ai\roblox_dex_ai.db]        |
-|    └── chats, messages, commands, providers, settings                 |
+|  [SQLite Store: %LOCALAPPDATA%\ryzex-dex-ai\ryzex_dex_ai.db]          |
+|    └── chats, messages, commands, providers, skills, settings         |
 +-----------------------------------------------------------------------+
                                ▲
                                │ HTTP JSON Polling (2s poll / 15s hb)
@@ -72,12 +72,12 @@ cargo run
 
 # หรือ Build ไฟล์ .exe แบบ Release (ฝังหน้าเว็บไว้ในไฟล์เดียว)
 cargo build --release
-.\target\release\roblox-dex-ai.exe
+.\target\release\ryzex-dex-ai.exe
 ```
 
 ### 3. รันแบบ Headless Server (ไม่เปิดหน้าต่าง)
 ```powershell
-.\target\debug\roblox-dex-ai.exe --headless-port 18840
+.\target\debug\ryzex-dex-ai.exe --headless-port 18840
 ```
 
 ### 4. รัน Automated Tests

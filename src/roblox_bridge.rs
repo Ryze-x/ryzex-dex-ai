@@ -83,7 +83,7 @@ pub fn render_loader_script(api_base: &str, token: &str) -> String {
     let api_url = format!("{}/api/roblox/agent", api_base.trim_end_matches('/'));
     format!(
         r#"--[[
-  Roblox DEX AI — Roblox DEX Connector
+  Ryzex DEX AI — Roblox DEX Connector
   วิธีใช้: รันสคริปต์นี้ใน Roblox Executor ขณะอยู่ในเกมที่ต้องการ
   หนึ่งสคริปต์ = หนึ่งแชท = หนึ่งการเชื่อมต่อ
   ห้ามแก้ไข TOKEN เพราะใช้ผูกกับแชทของคุณ
@@ -103,7 +103,7 @@ local requestFn = (syn and syn.request)
   or request
 
 if type(requestFn) ~= "function" then
-  warn("[RobloxDEX] Executor นี้ไม่รองรับ HTTP request — ไม่สามารถเชื่อมต่อได้")
+  warn("[RyzexDEX] Executor นี้ไม่รองรับ HTTP request — ไม่สามารถเชื่อมต่อได้")
   return
 end
 
@@ -111,7 +111,7 @@ local waitFn = (task and task.wait) or wait
 
 -- Single-instance guard: re-running this connector cleanly stops any previous loop for the same chat token
 local __env = (type(getgenv) == "function" and getgenv()) or _G
-local __connKey = "__ROBLOX_DEX_AI_CONN_" .. TOKEN
+local __connKey = "__RYZEX_DEX_AI_CONN_" .. TOKEN
 local __runNonce = tostring(os.clock()) .. "_" .. tostring(math.random(100000, 999999))
 __env[__connKey] = __runNonce
 local function isActiveConn()
@@ -411,11 +411,11 @@ local connectRes, connectErr = api("connect", {{
 }})
 
 if not connectRes then
-  warn("[RobloxDEX] เชื่อมต่อไม่สำเร็จ: " .. tostring(connectErr))
+  warn("[RyzexDEX] เชื่อมต่อไม่สำเร็จ: " .. tostring(connectErr))
   return
 end
 
-print("[RobloxDEX] เชื่อมต่อแล้ว — " .. tostring(connectRes.message or "connected"))
+print("[RyzexDEX] เชื่อมต่อแล้ว — " .. tostring(connectRes.message or "connected"))
 for _, cmd in ipairs(connectRes.commands or {{}}) do
   pcall(handleCommand, cmd)
 end
@@ -437,7 +437,7 @@ while isActiveConn() do
         pcall(handleCommand, cmd)
       end
     elseif status == 401 or status == 403 or status == 404 or status == 409 or status == 410 then
-      warn("[RobloxDEX] การเชื่อมต่อสิ้นสุด: " .. tostring(err))
+      warn("[RyzexDEX] การเชื่อมต่อสิ้นสุด: " .. tostring(err))
       break
     else
       consecutiveNetErrors = math.min(consecutiveNetErrors + 1, 20)
@@ -454,7 +454,7 @@ while isActiveConn() do
         pcall(handleCommand, cmd)
       end
     elseif status == 401 or status == 403 or status == 404 or status == 409 or status == 410 then
-      warn("[RobloxDEX] การเชื่อมต่อสิ้นสุด: " .. tostring(err))
+      warn("[RyzexDEX] การเชื่อมต่อสิ้นสุด: " .. tostring(err))
       break
     else
       consecutiveNetErrors = math.min(consecutiveNetErrors + 1, 20)
@@ -470,21 +470,21 @@ pub fn render_studio_plugin_script(api_base: &str, token: &str) -> String {
     let loader_url = format!("{}/api/roblox/loader?token={}", api_base.trim_end_matches('/'), token);
     format!(
         r#"--[[
-  Roblox DEX AI — Roblox Studio Plugin Wrapper
+  Ryzex DEX AI — Roblox Studio Plugin Wrapper
   วิธีติดตั้งใน Roblox Studio:
-  1. บันทึกไฟล์นี้เป็น RobloxDexConnector.lua ในโฟลเดอร์ Plugins ของ Roblox Studio
+  1. บันทึกไฟล์นี้เป็น RyzexDexConnector.lua ในโฟลเดอร์ Plugins ของ Roblox Studio
   2. เปิด Game Settings -> Security -> Allow HTTP Requests = ON
   3. กดปุ่ม "Connect DEX AI" บนแถบ Plugins Toolbar
 ]]
 
 local HttpService = game:GetService("HttpService")
-local toolbar = plugin:CreateToolbar("Roblox DEX AI")
-local toggleBtn = toolbar:CreateButton("Connect DEX AI", "Connect Studio DataModel to local Roblox DEX AI app", "rbxassetid://4458901886")
+local toolbar = plugin:CreateToolbar("Ryzex DEX AI")
+local toggleBtn = toolbar:CreateButton("Connect DEX AI", "Connect Studio DataModel to local Ryzex DEX AI app", "rbxassetid://4458901886")
 
 local running = false
 toggleBtn.Click:Connect(function()
   if running then
-    warn("[RobloxDEX] เชื่อมต่ออยู่แล้ว")
+    warn("[RyzexDEX] เชื่อมต่ออยู่แล้ว")
     return
   end
   running = true
@@ -495,14 +495,14 @@ toggleBtn.Click:Connect(function()
   if not ok then
     running = false
     toggleBtn:SetActive(false)
-    warn("[RobloxDEX] ดึง loader ไม่สำเร็จ: " .. tostring(src))
+    warn("[RyzexDEX] ดึง loader ไม่สำเร็จ: " .. tostring(src))
     return
   end
   local fn, err = loadstring(src)
   if not fn then
     running = false
     toggleBtn:SetActive(false)
-    warn("[RobloxDEX] โหลดสคริปต์ไม่สำเร็จ: " .. tostring(err))
+    warn("[RyzexDEX] โหลดสคริปต์ไม่สำเร็จ: " .. tostring(err))
     return
   end
   task.spawn(function()

@@ -1,12 +1,12 @@
 [package]
-name = "roblox-dex-ai"
+name = "ryzex-dex-ai"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Native Rust Desktop Roblox DEX Explorer + Multi-Provider AI & OpenCode Workspace"
+description = "Ryzex DEX AI — Native Rust Desktop Roblox DEX Explorer + Multi-Provider AI & OpenCode Workspace"
 
 [[bin]]
-name = "roblox-dex-ai"
+name = "ryzex-dex-ai"
 path = "src/main.rs"
 
 [dependencies]
