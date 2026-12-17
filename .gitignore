@@ -1,0 +1,23 @@
+# Rust build artifacts & packaged binaries
+/target/
+/dist/
+**/*.rs.bk
+*.bak
+*.bak-*
+
+# Frontend dependencies & build output
+/web/node_modules/
+/web/dist/
+
+# Local SQLite databases & runtime data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Environment & OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,44 @@
+[package]
+name = "roblox-dex-ai"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native Rust Desktop Roblox DEX Explorer + Multi-Provider AI & OpenCode Workspace"
+
+[[bin]]
+name = "roblox-dex-ai"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+axum = { version = "0.8", features = ["json", "macros"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6.0"
+futures-util = "0.3"
+hex = "0.4"
+mime_guess = "2"
+open = "5.3"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip", "deflate"] }
+rfd = "0.15"
+rusqlite = { version = "0.34", features = ["bundled"] }
+rust-embed = "8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tao = "0.38"
+tokio = { version = "1.44", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = "0.7"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+wry = "0.58"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
