@@ -74,6 +74,52 @@ fn resolve_data_dir(arg: Option<PathBuf>) -> PathBuf {
         .join("ryzex-dex-ai")
 }
 
+#[cfg(all(windows, has_embedded_webview2_loader))]
+const EMBEDDED_WEBVIEW2_LOADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/WebView2Loader.dll"));
+
+#[cfg(all(windows, has_embedded_webview2_loader))]
+fn ensure_embedded_webview2_loader(data_dir: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut std::ffi::c_void;
+        fn SetDllDirectoryW(lp_path_name: *const u16) -> i32;
+    }
+
+    let _ = std::fs::create_dir_all(data_dir);
+    let dll_path = data_dir.join("WebView2Loader.dll");
+    let needs_write = match std::fs::metadata(&dll_path) {
+        Ok(m) => m.len() != EMBEDDED_WEBVIEW2_LOADER.len() as u64,
+        Err(_) => true,
+    };
+    if needs_write {
+        let _ = std::fs::write(&dll_path, EMBEDDED_WEBVIEW2_LOADER);
+    }
+    let dir_wide: Vec<u16> = data_dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = SetDllDirectoryW(dir_wide.as_ptr());
+    }
+    if dll_path.is_file() {
+        let wide: Vec<u16> = dll_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = LoadLibraryW(wide.as_ptr());
+        }
+    }
+}
+
+#[cfg(not(all(windows, has_embedded_webview2_loader)))]
+fn ensure_embedded_webview2_loader(_data_dir: &std::path::Path) {}
+
 fn migrate_legacy_db_if_needed(new_db: &std::path::Path, legacy_db: &std::path::Path) {
     if new_db.exists() || !legacy_db.exists() {
         return;
@@ -104,6 +150,7 @@ fn main() -> Result<()> {
     let custom_dir_set = args.data_dir.is_some();
     let data_dir = resolve_data_dir(args.data_dir);
     std::fs::create_dir_all(&data_dir).ok();
+    ensure_embedded_webview2_loader(&data_dir);
     let db_path = data_dir.join("ryzex_dex_ai.db");
     if !custom_dir_set {
         if let Some(local_root) = dirs::data_local_dir() {
