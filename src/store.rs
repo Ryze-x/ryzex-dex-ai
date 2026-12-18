@@ -1,6 +1,8 @@
 use crate::models::{
-    AppSettings, AttachmentItem, ChatSummary, MessageRecord, ProviderConfig, RobloxCommand,
-    RobloxGameInfo, RobloxPlayerInfo, SkillRecord,
+    AiAccountRecord, AppSettings, AttachmentItem, ChatSummary, ComboEntry, ComboRecord,
+    GatewayApiKeyPublic, GatewayApiKeyRecord, GatewayStatsSummary, MessageRecord, ProviderConfig,
+    ProviderUsageStat, RequestLogRecord, RobloxCommand, RobloxGameInfo, RobloxPlayerInfo,
+    SkillRecord,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -48,6 +50,9 @@ impl AppStore {
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -4000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA wal_autocheckpoint = 1000;
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
@@ -126,6 +131,76 @@ impl AppStore {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS ai_accounts (
+                id TEXT PRIMARY KEY,
+                provider_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                auth_kind TEXT NOT NULL,
+                secret_enc TEXT NOT NULL DEFAULT '',
+                profile_dir TEXT NOT NULL DEFAULT '',
+                account_hint TEXT NOT NULL DEFAULT '',
+                priority INTEGER NOT NULL DEFAULT 100,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'active',
+                rate_limited_until TEXT,
+                backoff_level INTEGER NOT NULL DEFAULT 0,
+                model_locks_json TEXT NOT NULL DEFAULT '{}',
+                success_count INTEGER NOT NULL DEFAULT 0,
+                error_count INTEGER NOT NULL DEFAULT 0,
+                last_used_at TEXT,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ai_accounts_provider ON ai_accounts(provider_id, enabled, priority);
+
+            CREATE TABLE IF NOT EXISTS combos (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                strategy TEXT NOT NULL DEFAULT 'fallback',
+                entries_json TEXT NOT NULL DEFAULT '[]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS gateway_api_keys (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                key_hash TEXT NOT NULL UNIQUE,
+                key_prefix TEXT NOT NULL,
+                secret_enc TEXT NOT NULL DEFAULT '',
+                rtk_enabled INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                total_requests INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                saved_tokens INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS request_logs (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                api_format TEXT NOT NULL DEFAULT 'openai_chat',
+                api_key_id TEXT,
+                combo_name TEXT,
+                provider_id TEXT NOT NULL,
+                account_id TEXT,
+                model TEXT NOT NULL,
+                status_code INTEGER NOT NULL DEFAULT 200,
+                stream INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                saved_tokens INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                error_text TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_request_logs_created ON request_logs(created_at DESC);
             "#,
         )?;
 
@@ -144,11 +219,30 @@ impl AppStore {
             }
         }
 
+        // Idempotent column migration for per-chat linked workspace folder & write policy
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(chats)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            if !cols.iter().any(|c| c == "workspace_dir") {
+                conn.execute("ALTER TABLE chats ADD COLUMN workspace_dir TEXT", [])?;
+            }
+            if !cols.iter().any(|c| c == "workspace_write_policy") {
+                conn.execute(
+                    "ALTER TABLE chats ADD COLUMN workspace_write_policy TEXT NOT NULL DEFAULT 'ask'",
+                    [],
+                )?;
+            }
+        }
+
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
         store.expire_stale_commands_on_startup()?;
         store.ensure_seed_data()?;
+        store.ensure_default_gateway_key()?;
         Ok(store)
     }
 
@@ -506,7 +600,8 @@ Interview the user relentlessly until you reach a shared understanding. Map this
         let mut stmt = conn.prepare(
             "SELECT id, title, session_code, roblox_token, provider_id, model, opencode_session_id,
                     connected, player_json, game_json, executor, connected_at, last_heartbeat_at,
-                    snapshot_json, snapshot_updated_at, created_at, updated_at
+                    snapshot_json, snapshot_updated_at, created_at, updated_at,
+                    workspace_dir, workspace_write_policy
              FROM chats ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], map_chat_summary)?;
@@ -522,7 +617,8 @@ Interview the user relentlessly until you reach a shared understanding. Map this
         conn.query_row(
             "SELECT id, title, session_code, roblox_token, provider_id, model, opencode_session_id,
                     connected, player_json, game_json, executor, connected_at, last_heartbeat_at,
-                    snapshot_json, snapshot_updated_at, created_at, updated_at
+                    snapshot_json, snapshot_updated_at, created_at, updated_at,
+                    workspace_dir, workspace_write_policy
              FROM chats WHERE id = ?1",
             params![id],
             |row| {
@@ -541,7 +637,8 @@ Interview the user relentlessly until you reach a shared understanding. Map this
         conn.query_row(
             "SELECT id, title, session_code, roblox_token, provider_id, model, opencode_session_id,
                     connected, player_json, game_json, executor, connected_at, last_heartbeat_at,
-                    snapshot_json, snapshot_updated_at, created_at, updated_at
+                    snapshot_json, snapshot_updated_at, created_at, updated_at,
+                    workspace_dir, workspace_write_policy
              FROM chats WHERE roblox_token = ?1",
             params![token],
             map_chat_summary,
@@ -618,6 +715,44 @@ Interview the user relentlessly until you reach a shared understanding. Map this
         Ok(self.get_chat(id)?.map(|(s, _)| s))
     }
 
+    /// Update linked workspace directory (`Some("")` clears to NULL) and/or write policy.
+    pub fn update_chat_workspace(
+        &self,
+        id: &str,
+        workspace_dir: Option<&str>,
+        policy: Option<&str>,
+    ) -> Result<Option<ChatSummary>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db lock");
+        if let Some(dir) = workspace_dir {
+            let clean = dir.trim();
+            if clean.is_empty() {
+                conn.execute(
+                    "UPDATE chats SET workspace_dir = NULL, updated_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE chats SET workspace_dir = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![clean, now, id],
+                )?;
+            }
+        }
+        if let Some(pol) = policy {
+            let valid = match pol.trim() {
+                "auto_workspace" => "auto_workspace",
+                "deny" => "deny",
+                _ => "ask",
+            };
+            conn.execute(
+                "UPDATE chats SET workspace_write_policy = ?1, updated_at = ?2 WHERE id = ?3",
+                params![valid, now, id],
+            )?;
+        }
+        drop(conn);
+        Ok(self.get_chat(id)?.map(|(s, _)| s))
+    }
+
     pub fn delete_chat(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("db lock");
         let n = conn.execute("DELETE FROM chats WHERE id = ?1", params![id])?;
@@ -639,6 +774,17 @@ Interview the user relentlessly until you reach a shared understanding. Map this
             "UPDATE chats SET connected = 1, player_json = ?1, game_json = ?2, executor = ?3,
              connected_at = ?4, last_heartbeat_at = ?4, updated_at = ?4 WHERE id = ?5",
             params![player_json, game_json, executor, now, id],
+        )?;
+        drop(conn);
+        Ok(self.get_chat(id)?.map(|(s, _)| s))
+    }
+
+    pub fn update_chat_game_info(&self, id: &str, game: &RobloxGameInfo) -> Result<Option<ChatSummary>> {
+        let game_json = serde_json::to_string(game).ok();
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "UPDATE chats SET game_json = ?1 WHERE id = ?2",
+            params![game_json, id],
         )?;
         drop(conn);
         Ok(self.get_chat(id)?.map(|(s, _)| s))
@@ -1082,6 +1228,622 @@ Interview the user relentlessly until you reach a shared understanding. Map this
         }
         Ok(deleted)
     }
+
+    pub fn list_accounts(&self) -> Result<Vec<AiAccountRecord>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, provider_id, label, auth_kind, secret_enc, profile_dir, account_hint,
+                    priority, enabled, status, rate_limited_until, backoff_level, model_locks_json,
+                    success_count, error_count, last_used_at, last_error, created_at, updated_at
+             FROM ai_accounts ORDER BY provider_id ASC, priority ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], map_ai_account)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_accounts_for_provider(&self, provider_id: &str) -> Result<Vec<AiAccountRecord>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, provider_id, label, auth_kind, secret_enc, profile_dir, account_hint,
+                    priority, enabled, status, rate_limited_until, backoff_level, model_locks_json,
+                    success_count, error_count, last_used_at, last_error, created_at, updated_at
+             FROM ai_accounts WHERE provider_id = ?1 ORDER BY priority ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![provider_id], map_ai_account)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_account(&self, id: &str) -> Result<Option<AiAccountRecord>> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.query_row(
+            "SELECT id, provider_id, label, auth_kind, secret_enc, profile_dir, account_hint,
+                    priority, enabled, status, rate_limited_until, backoff_level, model_locks_json,
+                    success_count, error_count, last_used_at, last_error, created_at, updated_at
+             FROM ai_accounts WHERE id = ?1",
+            params![id],
+            map_ai_account,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_account(&self, acc: &AiAccountRecord) -> Result<AiAccountRecord> {
+        let locks_json = serde_json::to_string(&acc.model_locks)?;
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "INSERT INTO ai_accounts (
+                id, provider_id, label, auth_kind, secret_enc, profile_dir, account_hint,
+                priority, enabled, status, rate_limited_until, backoff_level, model_locks_json,
+                success_count, error_count, last_used_at, last_error, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             ON CONFLICT(id) DO UPDATE SET
+                provider_id = excluded.provider_id,
+                label = excluded.label,
+                auth_kind = excluded.auth_kind,
+                secret_enc = excluded.secret_enc,
+                profile_dir = excluded.profile_dir,
+                account_hint = excluded.account_hint,
+                priority = excluded.priority,
+                enabled = excluded.enabled,
+                status = excluded.status,
+                rate_limited_until = excluded.rate_limited_until,
+                backoff_level = excluded.backoff_level,
+                model_locks_json = excluded.model_locks_json,
+                success_count = excluded.success_count,
+                error_count = excluded.error_count,
+                last_used_at = excluded.last_used_at,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at",
+            params![
+                acc.id,
+                acc.provider_id,
+                acc.label,
+                acc.auth_kind,
+                acc.secret_enc,
+                acc.profile_dir,
+                acc.account_hint,
+                acc.priority,
+                if acc.enabled { 1 } else { 0 },
+                acc.status,
+                acc.rate_limited_until,
+                acc.backoff_level as i64,
+                locks_json,
+                acc.success_count as i64,
+                acc.error_count as i64,
+                acc.last_used_at,
+                acc.last_error,
+                acc.created_at,
+                acc.updated_at,
+            ],
+        )?;
+        Ok(acc.clone())
+    }
+
+    pub fn delete_account(&self, id: &str) -> Result<Option<AiAccountRecord>> {
+        let existing = self.get_account(id)?;
+        if existing.is_some() {
+            let conn = self.conn.lock().expect("db lock");
+            conn.execute("DELETE FROM ai_accounts WHERE id = ?1", params![id])?;
+        }
+        Ok(existing)
+    }
+
+    pub fn record_account_success(&self, id: &str, model: &str) -> Result<()> {
+        let Some(mut acc) = self.get_account(id)? else {
+            return Ok(());
+        };
+        let now = Utc::now().to_rfc3339();
+        acc.status = if acc.enabled { "active" } else { "disabled" }.into();
+        acc.rate_limited_until = None;
+        acc.backoff_level = 0;
+        acc.last_error.clear();
+        if !model.trim().is_empty() {
+            acc.model_locks.remove(model.trim());
+        }
+        acc.success_count = acc.success_count.saturating_add(1);
+        acc.last_used_at = Some(now.clone());
+        acc.updated_at = now;
+        self.upsert_account(&acc)?;
+        Ok(())
+    }
+
+    pub fn record_account_error(
+        &self,
+        id: &str,
+        model: &str,
+        cooldown_ms: u64,
+        new_backoff_level: Option<u32>,
+        model_scoped: bool,
+        err_msg: &str,
+    ) -> Result<()> {
+        let Some(mut acc) = self.get_account(id)? else {
+            return Ok(());
+        };
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        acc.error_count = acc.error_count.saturating_add(1);
+        acc.last_error = err_msg.chars().take(400).collect();
+        if let Some(lvl) = new_backoff_level {
+            acc.backoff_level = lvl;
+        }
+        if cooldown_ms > 0 {
+            let until = (now + chrono::Duration::milliseconds(cooldown_ms as i64)).to_rfc3339();
+            if model_scoped && !model.trim().is_empty() {
+                acc.model_locks.insert(model.trim().to_string(), until);
+                acc.status = "active".into();
+            } else {
+                acc.rate_limited_until = Some(until);
+                acc.status = "cooldown".into();
+            }
+        } else {
+            acc.status = "error".into();
+        }
+        acc.updated_at = now_str;
+        self.upsert_account(&acc)?;
+        Ok(())
+    }
+
+    pub fn reset_account_cooldown(&self, id: &str) -> Result<Option<AiAccountRecord>> {
+        let Some(mut acc) = self.get_account(id)? else {
+            return Ok(None);
+        };
+        acc.rate_limited_until = None;
+        acc.backoff_level = 0;
+        acc.model_locks.clear();
+        acc.last_error.clear();
+        acc.status = if acc.enabled { "active" } else { "disabled" }.into();
+        acc.updated_at = Utc::now().to_rfc3339();
+        self.upsert_account(&acc)?;
+        Ok(Some(acc))
+    }
+
+    pub fn hash_gateway_key(raw_key: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(raw_key.trim().as_bytes());
+        hex::encode(digest)
+    }
+
+    fn ensure_default_gateway_key(&self) -> Result<()> {
+        let count: i64 = {
+            let conn = self.conn.lock().expect("db lock");
+            conn.query_row("SELECT COUNT(*) FROM gateway_api_keys", [], |r| r.get(0))?
+        };
+        if count == 0 {
+            let _ = self.create_gateway_api_key("default-local", true)?;
+        }
+        Ok(())
+    }
+
+    pub fn create_gateway_api_key(
+        &self,
+        name: &str,
+        rtk_enabled: bool,
+    ) -> Result<(GatewayApiKeyPublic, String)> {
+        let raw_key = random_prefixed_token("rzx_", 36);
+        let key_hash = Self::hash_gateway_key(&raw_key);
+        let key_prefix = crate::vault::mask_secret(&raw_key);
+        let secret_enc = crate::vault::encrypt_secret(&raw_key)?;
+        let now = Utc::now().to_rfc3339();
+        let id = format!("gkey_{}", uuid::Uuid::new_v4().simple());
+        let clean_name = if name.trim().is_empty() {
+            "Local CLI Key"
+        } else {
+            name.trim()
+        };
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "INSERT INTO gateway_api_keys (
+                id, name, key_hash, key_prefix, secret_enc, rtk_enabled, enabled, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+            params![
+                id,
+                clean_name,
+                key_hash,
+                key_prefix,
+                secret_enc,
+                if rtk_enabled { 1 } else { 0 },
+                now
+            ],
+        )?;
+        let pub_key = GatewayApiKeyPublic {
+            id,
+            name: clean_name.to_string(),
+            key_prefix,
+            encrypted: crate::vault::is_encrypted(&secret_enc),
+            rtk_enabled,
+            enabled: true,
+            total_requests: 0,
+            total_tokens: 0,
+            saved_tokens: 0,
+            created_at: now,
+            last_used_at: None,
+        };
+        Ok((pub_key, raw_key))
+    }
+
+    pub fn list_gateway_api_keys(&self) -> Result<Vec<GatewayApiKeyPublic>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, key_prefix, secret_enc, rtk_enabled, enabled,
+                    total_requests, total_tokens, saved_tokens, created_at, last_used_at
+             FROM gateway_api_keys ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let sec: String = row.get(3)?;
+            Ok(GatewayApiKeyPublic {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                key_prefix: row.get(2)?,
+                encrypted: crate::vault::is_encrypted(&sec),
+                rtk_enabled: row.get::<_, i64>(4)? != 0,
+                enabled: row.get::<_, i64>(5)? != 0,
+                total_requests: row.get::<_, i64>(6)?.max(0) as u64,
+                total_tokens: row.get::<_, i64>(7)?.max(0) as u64,
+                saved_tokens: row.get::<_, i64>(8)?.max(0) as u64,
+                created_at: row.get(9)?,
+                last_used_at: row.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn reveal_first_or_key_secret(&self, key_id: Option<&str>) -> Result<Option<(GatewayApiKeyPublic, String)>> {
+        let conn = self.conn.lock().expect("db lock");
+        let row = if let Some(id) = key_id {
+            conn.query_row(
+                "SELECT id, name, key_prefix, secret_enc, rtk_enabled, enabled,
+                        total_requests, total_tokens, saved_tokens, created_at, last_used_at
+                 FROM gateway_api_keys WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        GatewayApiKeyPublic {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            key_prefix: r.get(2)?,
+                            encrypted: crate::vault::is_encrypted(r.get::<_, String>(3)?.as_str()),
+                            rtk_enabled: r.get::<_, i64>(4)? != 0,
+                            enabled: r.get::<_, i64>(5)? != 0,
+                            total_requests: r.get::<_, i64>(6)?.max(0) as u64,
+                            total_tokens: r.get::<_, i64>(7)?.max(0) as u64,
+                            saved_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+                            created_at: r.get(9)?,
+                            last_used_at: r.get(10)?,
+                        },
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        } else {
+            conn.query_row(
+                "SELECT id, name, key_prefix, secret_enc, rtk_enabled, enabled,
+                        total_requests, total_tokens, saved_tokens, created_at, last_used_at
+                 FROM gateway_api_keys WHERE enabled = 1 ORDER BY created_at ASC LIMIT 1",
+                [],
+                |r| {
+                    Ok((
+                        GatewayApiKeyPublic {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            key_prefix: r.get(2)?,
+                            encrypted: crate::vault::is_encrypted(r.get::<_, String>(3)?.as_str()),
+                            rtk_enabled: r.get::<_, i64>(4)? != 0,
+                            enabled: r.get::<_, i64>(5)? != 0,
+                            total_requests: r.get::<_, i64>(6)?.max(0) as u64,
+                            total_tokens: r.get::<_, i64>(7)?.max(0) as u64,
+                            saved_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+                            created_at: r.get(9)?,
+                            last_used_at: r.get(10)?,
+                        },
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        };
+        let Some((pub_key, enc)) = row else {
+            return Ok(None);
+        };
+        let raw = crate::vault::decrypt_secret(&enc)?;
+        Ok(Some((pub_key, raw)))
+    }
+
+    pub fn verify_gateway_api_key(&self, raw_key: &str) -> Result<Option<GatewayApiKeyRecord>> {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let hash = Self::hash_gateway_key(trimmed);
+        let conn = self.conn.lock().expect("db lock");
+        conn.query_row(
+            "SELECT id, name, key_hash, key_prefix, secret_enc, rtk_enabled, enabled,
+                    total_requests, total_tokens, saved_tokens, created_at, last_used_at
+             FROM gateway_api_keys WHERE key_hash = ?1",
+            params![hash],
+            |r| {
+                Ok(GatewayApiKeyRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    key_hash: r.get(2)?,
+                    key_prefix: r.get(3)?,
+                    secret_enc: r.get(4)?,
+                    rtk_enabled: r.get::<_, i64>(5)? != 0,
+                    enabled: r.get::<_, i64>(6)? != 0,
+                    total_requests: r.get::<_, i64>(7)?.max(0) as u64,
+                    total_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+                    saved_tokens: r.get::<_, i64>(9)?.max(0) as u64,
+                    created_at: r.get(10)?,
+                    last_used_at: r.get(11)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn toggle_gateway_api_key(
+        &self,
+        id: &str,
+        enabled: Option<bool>,
+        rtk_enabled: Option<bool>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut changed = 0usize;
+        if let Some(en) = enabled {
+            changed += conn.execute(
+                "UPDATE gateway_api_keys SET enabled = ?1 WHERE id = ?2",
+                params![if en { 1 } else { 0 }, id],
+            )?;
+        }
+        if let Some(rtk) = rtk_enabled {
+            changed += conn.execute(
+                "UPDATE gateway_api_keys SET rtk_enabled = ?1 WHERE id = ?2",
+                params![if rtk { 1 } else { 0 }, id],
+            )?;
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn delete_gateway_api_key(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db lock");
+        let n = conn.execute("DELETE FROM gateway_api_keys WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn list_combos(&self) -> Result<Vec<ComboRecord>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, strategy, entries_json, enabled, created_at, updated_at
+             FROM combos ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], map_combo)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn find_combo(&self, id_or_name: &str) -> Result<Option<ComboRecord>> {
+        let clean = id_or_name.trim();
+        let stripped = clean.strip_prefix("combo/").unwrap_or(clean);
+        let conn = self.conn.lock().expect("db lock");
+        conn.query_row(
+            "SELECT id, name, strategy, entries_json, enabled, created_at, updated_at
+             FROM combos WHERE id = ?1 OR LOWER(name) = LOWER(?2) LIMIT 1",
+            params![clean, stripped],
+            map_combo,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_combo(&self, combo: &ComboRecord) -> Result<ComboRecord> {
+        let entries_json = serde_json::to_string(&combo.entries)?;
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "INSERT INTO combos (id, name, strategy, entries_json, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                strategy = excluded.strategy,
+                entries_json = excluded.entries_json,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at",
+            params![
+                combo.id,
+                combo.name,
+                combo.strategy,
+                entries_json,
+                if combo.enabled { 1 } else { 0 },
+                combo.created_at,
+                combo.updated_at
+            ],
+        )?;
+        Ok(combo.clone())
+    }
+
+    pub fn delete_combo(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db lock");
+        let n = conn.execute("DELETE FROM combos WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn append_request_log(&self, log: &RequestLogRecord) -> Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "INSERT INTO request_logs (
+                id, source, api_format, api_key_id, combo_name, provider_id, account_id,
+                model, status_code, stream, input_tokens, output_tokens, saved_tokens,
+                latency_ms, error_text, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                log.id,
+                log.source,
+                log.api_format,
+                log.api_key_id,
+                log.combo_name,
+                log.provider_id,
+                log.account_id,
+                log.model,
+                log.status_code as i64,
+                if log.stream { 1 } else { 0 },
+                log.input_tokens as i64,
+                log.output_tokens as i64,
+                log.saved_tokens as i64,
+                log.latency_ms as i64,
+                log.error_text,
+                log.created_at
+            ],
+        )?;
+        if let Some(ref kid) = log.api_key_id {
+            let tot = (log.input_tokens + log.output_tokens) as i64;
+            conn.execute(
+                "UPDATE gateway_api_keys
+                 SET total_requests = total_requests + 1,
+                     total_tokens = total_tokens + ?1,
+                     saved_tokens = saved_tokens + ?2,
+                     last_used_at = ?3
+                 WHERE id = ?4",
+                params![tot, log.saved_tokens as i64, log.created_at, kid],
+            )?;
+        }
+        // Keep latest 1000 rows bounded
+        conn.execute(
+            "DELETE FROM request_logs WHERE id NOT IN (
+                SELECT id FROM request_logs ORDER BY created_at DESC LIMIT 1000
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_request_logs(&self, limit: usize) -> Result<Vec<RequestLogRecord>> {
+        let cap = limit.clamp(1, 500) as i64;
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, source, api_format, api_key_id, combo_name, provider_id, account_id,
+                    model, status_code, stream, input_tokens, output_tokens, saved_tokens,
+                    latency_ms, error_text, created_at
+             FROM request_logs ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![cap], |r| {
+            Ok(RequestLogRecord {
+                id: r.get(0)?,
+                source: r.get(1)?,
+                api_format: r.get(2)?,
+                api_key_id: r.get(3)?,
+                combo_name: r.get(4)?,
+                provider_id: r.get(5)?,
+                account_id: r.get(6)?,
+                model: r.get(7)?,
+                status_code: r.get::<_, i64>(8)?.clamp(100, 599) as u16,
+                stream: r.get::<_, i64>(9)? != 0,
+                input_tokens: r.get::<_, i64>(10)?.max(0) as u64,
+                output_tokens: r.get::<_, i64>(11)?.max(0) as u64,
+                saved_tokens: r.get::<_, i64>(12)?.max(0) as u64,
+                latency_ms: r.get::<_, i64>(13)?.max(0) as u64,
+                error_text: r.get(14)?,
+                created_at: r.get(15)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn compute_gateway_stats(&self) -> Result<GatewayStatsSummary> {
+        let conn = self.conn.lock().expect("db lock");
+        let (tot_req, ok_req, err_req, in_tok, out_tok, saved_tok, avg_lat) = conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(saved_tokens), 0),
+                COALESCE(CAST(AVG(latency_ms) AS INTEGER), 0)
+             FROM request_logs",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get::<_, i64>(4)?.max(0) as u64,
+                    r.get::<_, i64>(5)?.max(0) as u64,
+                    r.get::<_, i64>(6)?.max(0) as u64,
+                ))
+            },
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT
+                provider_id,
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(input_tokens + output_tokens), 0),
+                COALESCE(SUM(saved_tokens), 0)
+             FROM request_logs
+             GROUP BY provider_id
+             ORDER BY COUNT(*) DESC
+             LIMIT 20",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ProviderUsageStat {
+                provider_id: r.get(0)?,
+                requests: r.get::<_, i64>(1)?.max(0) as u64,
+                errors: r.get::<_, i64>(2)?.max(0) as u64,
+                tokens: r.get::<_, i64>(3)?.max(0) as u64,
+                saved_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+            })
+        })?;
+        let mut by_provider = Vec::new();
+        for r in rows {
+            by_provider.push(r?);
+        }
+
+        Ok(GatewayStatsSummary {
+            total_requests: tot_req,
+            success_requests: ok_req,
+            error_requests: err_req,
+            total_input_tokens: in_tok,
+            total_output_tokens: out_tok,
+            total_saved_tokens: saved_tok,
+            avg_latency_ms: avg_lat,
+            by_provider,
+        })
+    }
+}
+
+fn map_combo(row: &rusqlite::Row<'_>) -> rusqlite::Result<ComboRecord> {
+    let entries_str: String = row.get(3).unwrap_or_else(|_| "[]".into());
+    let entries: Vec<ComboEntry> = serde_json::from_str(&entries_str).unwrap_or_default();
+    Ok(ComboRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        strategy: row.get(2)?,
+        entries,
+        enabled: row.get::<_, i64>(4)? != 0,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
 }
 
 /// Normalize a skill name or markdown reference path (e.g. `references/instance-source-ui-spec.md` -> `instance-source-ui-spec`)
@@ -1194,6 +1956,10 @@ fn map_chat_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSummary> {
         instance_count,
         accessible_services,
         total_services,
+        workspace_dir: row.get::<_, Option<String>>(17).unwrap_or(None),
+        workspace_write_policy: row
+            .get::<_, String>(18)
+            .unwrap_or_else(|_| "ask".to_string()),
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
     })
@@ -1241,5 +2007,30 @@ fn map_skill(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRecord> {
         linked_skill_ids: serde_json::from_str(&links_str).unwrap_or_default(),
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
+    })
+}
+
+fn map_ai_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<AiAccountRecord> {
+    let locks_str: String = row.get(12).unwrap_or_else(|_| "{}".into());
+    Ok(AiAccountRecord {
+        id: row.get(0)?,
+        provider_id: row.get(1)?,
+        label: row.get(2)?,
+        auth_kind: row.get(3)?,
+        secret_enc: row.get(4)?,
+        profile_dir: row.get(5)?,
+        account_hint: row.get(6)?,
+        priority: row.get(7)?,
+        enabled: row.get::<_, i64>(8)? != 0,
+        status: row.get(9)?,
+        rate_limited_until: row.get(10)?,
+        backoff_level: row.get::<_, i64>(11).unwrap_or(0).max(0) as u32,
+        model_locks: serde_json::from_str(&locks_str).unwrap_or_default(),
+        success_count: row.get::<_, i64>(13).unwrap_or(0).max(0) as u64,
+        error_count: row.get::<_, i64>(14).unwrap_or(0).max(0) as u64,
+        last_used_at: row.get(15)?,
+        last_error: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
     })
 }

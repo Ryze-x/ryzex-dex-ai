@@ -263,11 +263,15 @@ Built-in Roblox DEX Tools available in this workspace:\n\
 - inspect_live_env: safely inspect live Camera (ViewportSize, CameraType, WorldToViewportPoint/WorldToScreenPoint), GuiInset, UserInputService (MouseBehavior), Teams, players summary, UI/Rendering capabilities (Highlight+Adornee, UIStroke, UICorner, BillboardGui, ScreenGui containers gethui/CoreGui/PlayerGui, Drawing.new Square/Line/Text/Circle), and executor capabilities with ZERO script errors\n\
 - trigger_rescan: request a fresh DEX snapshot scan\n\
 - run_luau_probe: custom Luau probe ONLY when the dedicated live tools above cannot answer the question (NEVER use this to test Highlight, Adornee, UIStroke, BillboardGui, Drawing.new, GUI containers, Camera, or Teams — inspect_live_env ALREADY returns all of those! Pre-bound: HttpService, Players, Workspace/WS, ReplicatedStorage/RS, UserInputService/UIS, GuiService/GS, Teams, TweenService/TS, CoreGui/CG, LocalPlayer/LP, Camera, all PascalCase Roblox services auto-resolved, plus print/add/log/safeGet/safeSet/safeCall/safeNew/safeDrawing/safeDestroy; ALWAYS check `if obj then` before indexing)\n\
+- list_workspace_files / read_workspace_file: inspect and read local script files inside the folder linked to this chat\n\
+- write_workspace_file / edit_workspace_file / create_workspace_folder: write or edit real script files on the user's disk outside the chat (automatically prompts the user for approval unless auto-write is enabled; if the user denies, show the code directly in chat without retrying the write tool)\n\
+- web_search / fetch_webpage: search the web (DuckDuckGo) and read public web pages whenever you encounter an unfamiliar Roblox game, PlaceId, executor compatibility quirk, Luau API, or error you are unsure about (always verify facts from retrieved results)\n\
 Execution & Response Discipline:\n\
 - ALWAYS prefer inspect_live_player, inspect_live_path, list_live_remotes, and inspect_live_env over hand-writing run_luau_probe so probes never fail with nil/property errors.\n\
 - Batch related checks into 2-4 focused tool calls rather than running 10+ tiny micro-probes. Once you have the core structure, stop probing and write the complete, runnable solution.\n\
 - NEVER output English chain-of-thought, scratchpad monologue, or unfinished test plans (e.g. 'Hmm...', 'Actually wait...', 'Let me run a test...') in your visible reply. Always deliver a clean, finished Thai answer with complete working code.\n\
-- For any non-trivial or multi-step request, call update_plan first to outline your plan and keep it updated as you execute each step.";
+- For any non-trivial or multi-step request, call update_plan first to outline your plan and keep it updated as you execute each step.\n\
+- When useful next steps or follow-up actions exist at the end of your reply (e.g. after checking game/executor info, scanning, or explaining options), append 2-3 short clickable button lines at the very end using the exact format `[[action:ชื่อปุ่มสั้นๆ|คำสั่งที่จะส่งให้ทำต่อทันที]]` (never explain the tag syntax in prose).";
 
 pub fn build_roblox_system_prompt(
     chat: &ChatSummary,
@@ -409,6 +413,17 @@ pub fn build_roblox_system_prompt(
             "- Player: {} (@{}, UserId: {})\n",
             player.display_name, player.username, player.user_id
         ));
+    }
+    if let Some(ref ws) = chat.workspace_dir {
+        if !ws.trim().is_empty() {
+            prompt.push_str(&format!(
+                "\nLinked Local Workspace Folder:\n- Path: {}\n- Write Policy: {} (use write_workspace_file / edit_workspace_file / create_workspace_folder when the user asks to write or save scripts to files)\n",
+                ws.trim(),
+                chat.workspace_write_policy
+            ));
+        }
+    } else {
+        prompt.push_str("\nLocal Workspace Folder: Not linked yet (you may still call write_workspace_file if the user explicitly asks to write/save to a file — the app will prompt the user to pick a folder and approve).\n");
     }
 
     if let Some(snap) = snapshot {
@@ -1158,6 +1173,14 @@ where
 
         if round >= 5 {
             compact_old_tool_messages(&mut messages);
+        }
+        let rtk_on = state
+            .store
+            .get_settings()
+            .map(|s| s.rtk_enabled)
+            .unwrap_or(true);
+        if rtk_on {
+            let _ = crate::rtk::compress_openai_messages(&mut messages, true);
         }
         let mut think_filter = ThinkStreamFilter::new();
         let mut round_streamed_any = false;

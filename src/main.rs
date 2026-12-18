@@ -1,14 +1,30 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod account_pool;
 mod ai;
 mod assets;
+mod catalog;
+mod cli;
+mod cli_agents;
+mod cli_connect;
+mod combos;
+mod dashboard;
+mod gateway;
+mod mcp_server;
 mod models;
+mod oauth;
 mod opencode;
 mod roblox_bridge;
+mod router9;
 mod routes;
+mod rtk;
 mod state;
 mod store;
 mod tools;
+mod translator;
+mod vault;
+mod web_tools;
+mod workspace_fs;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -20,11 +36,14 @@ use store::AppStore;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::{ResizeDirection, Theme, WindowBuilder};
+use tao::window::{Icon, ResizeDirection, Theme, WindowBuilder};
 #[cfg(windows)]
 use tao::platform::windows::WindowBuilderExtWindows;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+#[cfg(windows)]
+use wry::{MemoryUsageLevel, WebContext, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
+#[cfg(not(windows))]
 use wry::WebViewBuilder;
 
 #[derive(Parser, Debug)]
@@ -49,7 +68,34 @@ struct Args {
     /// Override data directory for SQLite database and OpenCode context files
     #[arg(long)]
     data_dir: Option<PathBuf>,
+
+    /// Optional CLI subcommand (omit to launch the native Desktop GUI)
+    #[command(subcommand)]
+    command: Option<cli::CliCommand>,
 }
+
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.is_empty() {
+        return;
+    }
+    // Never attach/allocate console in MCP stdio mode (stdin/stdout are JSON-RPC pipes)
+    if raw_args.iter().any(|a| a == "mcp") {
+        return;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_cli() {}
 
 fn generate_session_token() -> String {
     let mut bytes = [0u8; 32];
@@ -139,18 +185,41 @@ fn migrate_legacy_db_if_needed(new_db: &std::path::Path, legacy_db: &std::path::
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "ryzex_dex_ai=info".into()),
-        )
-        .init();
+    attach_parent_console_if_cli();
 
     let args = Args::parse();
+
+    // Keep stdout clean for JSON-RPC MCP stdio mode (log only to stderr)
+    if !matches!(args.command, Some(cli::CliCommand::Mcp { .. })) {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "ryzex_dex_ai=info".into()),
+            )
+            .with_writer(std::io::stderr)
+            .init();
+    }
+
     let custom_dir_set = args.data_dir.is_some();
     let data_dir = resolve_data_dir(args.data_dir);
     std::fs::create_dir_all(&data_dir).ok();
-    ensure_embedded_webview2_loader(&data_dir);
+
+    // Fast path for MCP stdio bridge (no DB or WebView2 needed)
+    if let Some(cli::CliCommand::Mcp {
+        chat,
+        server,
+        token,
+    }) = args.command
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return rt.block_on(mcp_server::run_stdio_mcp_server(&chat, &server, &token));
+    }
+
+    if args.command.is_none() && args.headless_port.is_none() {
+        ensure_embedded_webview2_loader(&data_dir);
+    }
     let db_path = data_dir.join("ryzex_dex_ai.db");
     if !custom_dir_set {
         if let Some(local_root) = dirs::data_local_dir() {
@@ -167,6 +236,13 @@ fn main() -> Result<()> {
         .build()
         .context("failed to start Tokio runtime")?;
 
+    // Standalone CLI subcommands (`cli`, `ask`, `serve`, `status`, `login`)
+    if let Some(subcmd) = args.command {
+        let preferred_port = args.port.unwrap_or(settings.bridge_port);
+        let state = AppState::new(store, api_token, data_dir, preferred_port, None);
+        return rt.block_on(cli::run_cli_command(subcmd, state));
+    }
+
     // Headless mode
     if let Some(port) = args.headless_port {
         let state = AppState::new(store, api_token.clone(), data_dir, port, None);
@@ -177,6 +253,12 @@ fn main() -> Result<()> {
                 .with_context(|| format!("failed to bind {addr}"))?;
             let bound = listener.local_addr()?;
             *state.bound_port.lock().expect("port lock") = bound.port();
+            {
+                let r9_state = state.clone();
+                tokio::spawn(async move {
+                    router9::startup_auto_connect_router9(r9_state).await;
+                });
+            }
             let app = routes::build_router(state.clone());
 
             println!(
@@ -203,6 +285,19 @@ fn main() -> Result<()> {
     let preferred_port = args.port.unwrap_or(settings.bridge_port);
 
     let state = AppState::new(store, api_token, data_dir, preferred_port, Some(proxy));
+    {
+        let r9_state = state.clone();
+        rt.spawn(async move {
+            router9::startup_auto_connect_router9(r9_state).await;
+        });
+    }
+    if settings.gateway_auto_start && settings.gateway_port != preferred_port {
+        let gw_state = state.clone();
+        let gw_port = settings.gateway_port;
+        rt.spawn(async move {
+            let _ = gateway::start_dedicated_gateway_server(&gw_state, gw_port).await;
+        });
+    }
     let shutdown_tok = CancellationToken::new();
     let server_shutdown = shutdown_tok.clone();
     let server_state = state.clone();
@@ -230,6 +325,13 @@ fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(|| format!("http://127.0.0.1:{bound_port}/"));
 
+    let window_icon = Icon::from_rgba(
+        include_bytes!("../assets/icon_64.rgba").to_vec(),
+        64,
+        64,
+    )
+    .ok();
+
     let mut wb = WindowBuilder::new()
         .with_title("Ryzex DEX AI")
         .with_inner_size(LogicalSize::new(1380.0_f64, 860.0_f64))
@@ -237,6 +339,7 @@ fn main() -> Result<()> {
         .with_decorations(false)
         .with_maximized(true)
         .with_resizable(true)
+        .with_window_icon(window_icon)
         .with_theme(initial_theme);
     #[cfg(windows)]
     {
@@ -246,8 +349,20 @@ fn main() -> Result<()> {
         .build(&event_loop)
         .context("failed to build native window")?;
 
+    #[cfg(windows)]
+    let mut web_context = WebContext::new(Some(state.data_dir.join("webview2")));
     let ipc_proxy = event_loop.create_proxy();
-    let _webview = WebViewBuilder::new()
+    #[cfg(windows)]
+    let webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_additional_browser_args(
+            "--disable-gpu --disable-gpu-shader-disk-cache --disk-cache-size=1048576 \
+             --disable-background-networking --disable-component-update --disable-domain-reliability \
+             --no-pings --renderer-process-limit=1 --js-flags=--max-old-space-size=128 \
+             --disable-features=msWebOOUI,Translate,BackForwardCache,MediaRouter,OptimizationHints,AutofillServerCommunication,InterestFeedContentSuggestions,SpareRendererForSitePerProcess",
+        );
+    #[cfg(not(windows))]
+    let webview_builder = WebViewBuilder::new();
+    let webview = webview_builder
         .with_url(&target_url)
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
@@ -305,6 +420,28 @@ fn main() -> Result<()> {
             }
             Event::UserEvent(ShellEvent::ResizeWindow(dir)) => {
                 let _ = window.drag_resize_window(dir);
+            }
+            #[cfg(windows)]
+            Event::WindowEvent {
+                event: WindowEvent::Focused(focused),
+                ..
+            } => {
+                let level = if focused {
+                    MemoryUsageLevel::Normal
+                } else {
+                    MemoryUsageLevel::Low
+                };
+                let _ = webview.set_memory_usage_level(level);
+                if !focused {
+                    #[link(name = "kernel32")]
+                    extern "system" {
+                        fn GetCurrentProcess() -> isize;
+                        fn SetProcessWorkingSetSize(h: isize, min: usize, max: usize) -> i32;
+                    }
+                    unsafe {
+                        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+                    }
+                }
             }
             Event::UserEvent(ShellEvent::CloseWindow)
             | Event::WindowEvent {
@@ -551,7 +688,9 @@ mod tests {
         assert!(!stored_avatar.starts_with("rbxthumb://"));
         assert!(stored_avatar.is_empty() || stored_avatar.starts_with("https://"));
         assert_eq!(detail["chat"]["instance_count"], 42);
-        assert_eq!(detail["chat"]["game"]["name"], "Ugc");
+        let stored_game_name = detail["chat"]["game"]["name"].as_str().unwrap_or("");
+        assert!(!stored_game_name.is_empty());
+        assert_eq!(detail["chat"]["executor"], "Roblox Studio");
         assert_eq!(detail["snapshot"]["services"][0]["children"][0]["name"], "Map");
 
         // 5. Disconnect rotates token & invalidates old token immediately
@@ -952,6 +1091,8 @@ mod tests {
             instance_count: 0,
             accessible_services: 0,
             total_services: 9,
+            workspace_dir: None,
+            workspace_write_policy: "ask".into(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -1588,5 +1729,887 @@ mod tests {
         migrate_legacy_db_if_needed(&new_db, &legacy_db);
         assert_eq!(std::fs::read(&new_db).unwrap(), b"legacy-sqlite-bytes");
         let _ = std::fs::remove_dir_all(&mig_root);
+    }
+
+    #[tokio::test]
+    async fn workspace_fs_blocks_traversal_and_approval_gate_works() {
+        let root = std::env::temp_dir().join(format!("ryzex_ws_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Path traversal must be rejected
+        assert!(workspace_fs::resolve_inside_workspace(&root, "../evil.lua").is_err());
+        assert!(workspace_fs::resolve_inside_workspace(&root, "a/../../evil.lua").is_err());
+        let ok_path = workspace_fs::resolve_inside_workspace(&root, "scripts/hub.luau").unwrap();
+        assert!(ok_path.ends_with(std::path::Path::new("scripts").join("hub.luau")));
+
+        // 2. Approval gate: policy='ask' pauses until approved, then writes file & upgrades to auto_workspace
+        let store = AppStore::open_in_memory().unwrap();
+        let chat = store.create_chat(Some("WS Test"), None, None).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let updated = store
+            .update_chat_workspace(&chat.id, Some(&root_str), Some("ask"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.workspace_dir.as_deref(), Some(root_str.as_str()));
+        assert_eq!(updated.workspace_write_policy, "ask");
+
+        let state = AppState::new(store.clone(), "tok_ws".into(), root.clone(), 18840, None);
+        let mut rx = state.sse_tx.subscribe();
+
+        let state_bg = state.clone();
+        let chat_id = chat.id.clone();
+        let write_handle = tokio::spawn(async move {
+            workspace_fs::execute_write_file_tool(
+                &state_bg,
+                &chat_id,
+                "tc_w1",
+                "scripts/auto_farm.luau",
+                "print('hello workspace')\n",
+                "เขียนสคริปต์ลงไฟล์",
+                true,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+        });
+
+        // Wait for SSE file_approval_requested and approve with trust
+        let mut approved_id = None;
+        for _ in 0..10 {
+            if let Ok(ev) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await
+            {
+                if let Ok(e) = ev {
+                    if e.event == "file_approval_requested" {
+                        approved_id = e.data["approval_id"].as_str().map(str::to_string);
+                        break;
+                    }
+                }
+            }
+        }
+        let apr_id = approved_id.expect("should emit file_approval_requested");
+        state
+            .resolve_approval(
+                &chat.id,
+                &apr_id,
+                models::FileApprovalDecision {
+                    decision: "approve_and_trust".into(),
+                    override_dir: None,
+                    override_filename: None,
+                    note: None,
+                },
+            )
+            .unwrap();
+
+        let (ok, _summary, out) = write_handle.await.unwrap();
+        assert!(ok, "expected write to succeed: {out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("scripts").join("auto_farm.luau")).unwrap(),
+            "print('hello workspace')\n"
+        );
+        // Policy must now be auto_workspace
+        let chat_after = store.get_chat(&chat.id).unwrap().unwrap().0;
+        assert_eq!(chat_after.workspace_write_policy, "auto_workspace");
+
+        // Next edit succeeds automatically without blocking on approval
+        let (ok2, _s2, out2) = workspace_fs::execute_edit_file_tool(
+            &state,
+            &chat.id,
+            "tc_e1",
+            "scripts/auto_farm.luau",
+            "hello workspace",
+            "updated workspace",
+            "แก้ข้อความ",
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(ok2, "expected auto edit to succeed: {out2}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("scripts").join("auto_farm.luau")).unwrap(),
+            "print('updated workspace')\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn oauth_pkce_router9_filter_mcp_and_cli_parsing() {
+        // 1. RFC 7636 PKCE S256 test vector
+        let challenge = oauth::pkce_challenge_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+        assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+
+        // 2. 9Router Ryzex model filter
+        let sample = vec![
+            "cc/claude-sonnet-4-5".into(),
+            "cx/gpt-5.3-codex".into(),
+            "gc/gemini-2.5-pro".into(),
+            "unknown-random-provider/foo".into(),
+        ];
+        let matched = router9::filter_models_for_ryzex(&sample, "ryzex_matched");
+        assert_eq!(matched.len(), 3);
+        assert_eq!(router9::filter_models_for_ryzex(&sample, "all").len(), 4);
+
+        // 3. MCP initialize + tools/list + tools/call roundtrip against ephemeral Axum server
+        let store = AppStore::open_in_memory().unwrap();
+        let chat = store.create_chat(Some("MCP Test"), None, None).unwrap();
+        let state = AppState::new(
+            store,
+            "tok_mcp_test".into(),
+            std::env::temp_dir().join("ryzex_mcp_test"),
+            0,
+            None,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = routes::build_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let http = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+        let init = mcp_server::handle_mcp_request(
+            &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+            &http,
+            &base,
+            &chat.id,
+            "tok_mcp_test",
+        )
+        .await
+        .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "ryzex-dex-ai");
+
+        let list = mcp_server::handle_mcp_request(
+            &serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            &http,
+            &base,
+            &chat.id,
+            "tok_mcp_test",
+        )
+        .await
+        .unwrap();
+        let tools_arr = list["result"]["tools"].as_array().unwrap();
+        assert!(tools_arr.iter().any(|t| t["name"] == "write_workspace_file"));
+        assert!(tools_arr.iter().any(|t| t["name"] == "inspect_live_env"));
+
+        let call = mcp_server::handle_mcp_request(
+            &serde_json::json!({
+                "jsonrpc":"2.0",
+                "id":3,
+                "method":"tools/call",
+                "params":{"name":"get_session_info","arguments":{}}
+            }),
+            &http,
+            &base,
+            &chat.id,
+            "tok_mcp_test",
+        )
+        .await
+        .unwrap();
+        assert_eq!(call["result"]["isError"], false);
+        assert!(call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("connected"));
+        srv.abort();
+
+        // 4. CLI parser keeps legacy flags & parses new subcommands
+        let legacy = Args::try_parse_from(["ryzex-dex-ai", "--headless-port", "19999"]).unwrap();
+        assert_eq!(legacy.headless_port, Some(19999));
+        assert!(legacy.command.is_none());
+
+        let sub = Args::try_parse_from(["ryzex-dex-ai", "cli", "--auto-approve"]).unwrap();
+        assert!(matches!(
+            sub.command,
+            Some(cli::CliCommand::Cli {
+                auto_approve: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn dpapi_vault_roundtrip_and_masking() {
+        let secret = "sk-or-v1-super-secret-token-9876543210";
+        let enc = vault::encrypt_secret(secret).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(vault::is_encrypted(&enc));
+            assert!(!enc.contains("super-secret"));
+        }
+        // Idempotent: encrypting an already encrypted string keeps it intact
+        assert_eq!(vault::encrypt_secret(&enc).unwrap(), enc);
+        assert_eq!(vault::decrypt_secret(&enc).unwrap(), secret);
+        // Legacy plaintext backward-compat
+        assert_eq!(vault::decrypt_secret("legacy_plain_key").unwrap(), "legacy_plain_key");
+        let masked = vault::mask_secret(secret);
+        assert!(masked.starts_with("sk-o") && masked.ends_with("3210"));
+        assert!(!masked.contains("super-secret"));
+    }
+
+    #[test]
+    fn account_pool_failover_backoff_model_lock_and_undo_backup() {
+        let store = AppStore::open_in_memory().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let mk_acc = |id: &str, label: &str, prio: i32| models::AiAccountRecord {
+            id: id.into(),
+            provider_id: "openrouter_oauth".into(),
+            label: label.into(),
+            auth_kind: "oauth_key".into(),
+            secret_enc: vault::encrypt_secret("sk-test-1234567890").unwrap(),
+            profile_dir: String::new(),
+            account_hint: "sk-t••••7890".into(),
+            priority: prio,
+            enabled: true,
+            status: "active".into(),
+            rate_limited_until: None,
+            backoff_level: 0,
+            model_locks: std::collections::HashMap::new(),
+            success_count: 0,
+            error_count: 0,
+            last_used_at: None,
+            last_error: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        store.upsert_account(&mk_acc("a1", "Account #1", 10)).unwrap();
+        store.upsert_account(&mk_acc("a2", "Account #2", 20)).unwrap();
+
+        let rr = std::sync::atomic::AtomicUsize::new(0);
+        // Priority order picks a1 first
+        let (cands, _) = account_pool::select_candidate_accounts(
+            &store,
+            "openrouter_oauth",
+            "claude-sonnet-4",
+            "priority",
+            &rr,
+        );
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].id, "a1");
+
+        // 400 request-scoped error must NOT trigger account fallback/lock
+        let req_err = account_pool::classify_fallback_error(Some(400), "context length exceeded", 0);
+        assert!(!req_err.should_fallback);
+        assert!(req_err.request_scoped);
+
+        // 429 model-scoped rate limit locks a1 only for claude-sonnet-4
+        let rl = account_pool::classify_fallback_error(
+            Some(429),
+            "HTTP 429: selected model is at capacity",
+            0,
+        );
+        assert!(rl.should_fallback);
+        assert!(rl.model_scoped);
+        assert_eq!(rl.cooldown_ms, 1_000);
+        store
+            .record_account_error("a1", "claude-sonnet-4", 60_000, rl.new_backoff_level, true, "429")
+            .unwrap();
+
+        // For claude-sonnet-4 -> a1 is skipped, a2 is selected!
+        let (cands_sonnet, _) = account_pool::select_candidate_accounts(
+            &store,
+            "openrouter_oauth",
+            "claude-sonnet-4",
+            "priority",
+            &rr,
+        );
+        assert_eq!(cands_sonnet.len(), 1);
+        assert_eq!(cands_sonnet[0].id, "a2");
+
+        // For claude-haiku-4 -> a1 is STILL available because lock is model-scoped!
+        let (cands_haiku, _) = account_pool::select_candidate_accounts(
+            &store,
+            "openrouter_oauth",
+            "claude-haiku-4",
+            "priority",
+            &rr,
+        );
+        assert_eq!(cands_haiku.len(), 2);
+        assert_eq!(cands_haiku[0].id, "a1");
+
+        // Workspace snapshot backup + 1-click Undo restores previous file bytes exactly
+        let tmp = std::env::temp_dir().join(format!("ryzex_undo_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script = tmp.join("farm.luau");
+        std::fs::write(&script, "local v = 1\n").unwrap();
+        let bak_id = workspace_fs::snapshot_file_backup(&tmp, &script).unwrap();
+        workspace_fs::atomic_write_file(&script, b"local v = 2\n", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "local v = 2\n");
+        let restored = workspace_fs::undo_file_backup(&tmp, &bak_id).unwrap();
+        assert_eq!(restored["ok"], true);
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "local v = 1\n");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_provider_route_decrypts_account_pool_and_write_direct_undo_works() {
+        use axum::http::header;
+        use axum::routing::get;
+        use axum::{http::HeaderMap, Json as AxumJson, Router as AxumRouter};
+
+        // 1. Mock OpenAI-compat /models requiring exact Bearer token
+        let mock_app = AxumRouter::new().route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer sk-dpapi-pool-secret-xyz" {
+                    (
+                        StatusCode::OK,
+                        AxumJson(json!({ "data": [{ "id": "qwen/qwen3-coder:free" }] })),
+                    )
+                } else {
+                    (StatusCode::UNAUTHORIZED, AxumJson(json!({ "error": "bad token" })))
+                }
+            }),
+        );
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let (base, app_token, cancel) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // Create provider with empty api_key (just like openrouter_oauth)
+        client
+            .post(format!("{base}/api/providers"))
+            .bearer_auth(&app_token)
+            .json(&json!({
+                "id": "openrouter_oauth",
+                "name": "OpenRouter (OAuth Pool)",
+                "kind": "openai_compat",
+                "base_url": format!("http://127.0.0.1:{mock_port}/v1"),
+                "api_key": "",
+                "default_model": "qwen/qwen3-coder:free",
+                "models": []
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        // Add DPAPI-encrypted secret in ai_accounts
+        let acc_resp: Value = client
+            .post(format!("{base}/api/accounts"))
+            .bearer_auth(&app_token)
+            .json(&json!({
+                "provider_id": "openrouter_oauth",
+                "label": "Pool #1",
+                "auth_kind": "api_key",
+                "secret": "sk-dpapi-pool-secret-xyz"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(acc_resp["account"]["has_secret"], true);
+
+        // test_provider_route must decrypt pool key & pass!
+        let test_res: Value = client
+            .post(format!("{base}/api/providers/openrouter_oauth/test"))
+            .bearer_auth(&app_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(test_res["ok"], true, "expected pool test to pass: {test_res}");
+
+        // Workspace write-direct + HTTP undo
+        let boot: Value = client
+            .get(format!("{base}/api/bootstrap"))
+            .bearer_auth(&app_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let chat_id = boot["chats"][0]["id"].as_str().unwrap().to_string();
+
+        let ws = std::env::temp_dir().join(format!("ryzex_ws_http_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let target = ws.join("esp.luau");
+        std::fs::write(&target, "-- v1").unwrap();
+
+        client
+            .patch(format!("{base}/api/chats/{chat_id}/workspace"))
+            .bearer_auth(&app_token)
+            .json(&json!({ "workspace_dir": ws.to_string_lossy() }))
+            .send()
+            .await
+            .unwrap();
+
+        let wr: Value = client
+            .post(format!("{base}/api/workspace/write-direct"))
+            .bearer_auth(&app_token)
+            .json(&json!({
+                "chat_id": chat_id,
+                "mode": "workspace",
+                "filename": "esp.luau",
+                "content": "-- v2"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wr["ok"], true);
+        let bak_id = wr["backup_id"].as_str().unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "-- v2");
+
+        let undo_res: Value = client
+            .post(format!("{base}/api/workspace/undo"))
+            .bearer_auth(&app_token)
+            .json(&json!({ "backup_id": bak_id, "chat_id": chat_id }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(undo_res["ok"], true);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "-- v1");
+
+        let _ = std::fs::remove_dir_all(&ws);
+        cancel.cancel();
+    }
+
+    #[test]
+    fn rtk_and_protocol_translator_and_cli_connect_roundtrip() {
+        // 1. RTK compresses repeated/verbose tool output and counts saved tokens
+        let repeated = (0..60)
+            .map(|_| "same verbose diagnostic line from explorer")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (compact, saved) = rtk::compress_tool_text(&repeated, 1000);
+        assert!(saved > 100);
+        assert!(compact.contains("repeated 59 identical line(s)"));
+
+        // 2. Anthropic /v1/messages -> Canonical -> OpenAI -> Anthropic + Responses translation
+        let anth_req = json!({
+            "model": "combo/coding",
+            "system": "Be concise",
+            "max_tokens": 512,
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "Inspect Workspace" }] }
+            ],
+            "tools": [{
+                "name": "list_services",
+                "description": "List services",
+                "input_schema": { "type": "object", "properties": {} }
+            }]
+        });
+        let canon = translator::from_anthropic_messages(&anth_req);
+        assert_eq!(canon.model, "combo/coding");
+        assert_eq!(canon.messages[0]["role"], "system");
+        assert_eq!(canon.messages[1]["role"], "user");
+        assert!(canon.tools.as_ref().unwrap().len() == 1);
+
+        let openai_resp = json!({
+            "id": "chatcmpl-123",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Workspace has Map." }
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17 }
+        });
+        let back_anth = translator::translate_openai_response_to(
+            translator::InboundFormat::AnthropicMessages,
+            &openai_resp,
+            "combo/coding",
+        );
+        assert_eq!(back_anth["type"], "message");
+        assert_eq!(back_anth["content"][0]["text"], "Workspace has Map.");
+
+        let back_resp = translator::translate_openai_response_to(
+            translator::InboundFormat::OpenAiResponses,
+            &openai_resp,
+            "combo/coding",
+        );
+        assert_eq!(back_resp["object"], "response");
+        assert_eq!(back_resp["output"][0]["content"][0]["text"], "Workspace has Map.");
+
+        // 3. cli_connect connects, backs up existing files, inspects, and resets cleanly
+        let home = std::env::temp_dir().join(format!("ryzex_home_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"theme":"dark","env":{"KEEP_ME":"1"}}"#,
+        )
+        .unwrap();
+
+        let claude_view = cli_connect::connect_tool_in_home(
+            &home,
+            "claude",
+            "http://127.0.0.1:20128",
+            "rzx_test_secret_1234",
+            Some("combo/coding"),
+        )
+        .unwrap();
+        assert!(claude_view.configured);
+        assert!(claude_view.has_backup);
+        assert_eq!(claude_view.base_url, "http://127.0.0.1:20128");
+        assert_eq!(claude_view.model, "combo/coding");
+
+        let codex_view = cli_connect::connect_tool_in_home(
+            &home,
+            "codex",
+            "http://127.0.0.1:20128",
+            "rzx_test_secret_1234",
+            None,
+        )
+        .unwrap();
+        assert!(codex_view.configured);
+
+        let opencode_view = cli_connect::connect_tool_in_home(
+            &home,
+            "opencode",
+            "http://127.0.0.1:20128",
+            "rzx_test_secret_1234",
+            Some("combo/coding"),
+        )
+        .unwrap();
+        assert!(opencode_view.configured);
+
+        let all = cli_connect::inspect_all_tools_in_home(&home);
+        assert_eq!(all.iter().filter(|t| t.configured).count(), 3);
+
+        // Reset restores original Claude settings.json byte-for-byte
+        assert!(cli_connect::reset_tool_in_home(&home, "claude").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            r#"{"theme":"dark","env":{"KEEP_ME":"1"}}"#
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn gateway_v1_combo_failover_and_stats_end_to_end() {
+        use axum::routing::post;
+        use axum::{Json as AxumJson, Router as AxumRouter};
+
+        // Upstream 1 always returns 429 rate-limit; Upstream 2 returns success
+        let mock_up = AxumRouter::new()
+            .route(
+                "/p1/chat/completions",
+                post(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        AxumJson(json!({ "error": { "message": "rate limit reached" } })),
+                    )
+                }),
+            )
+            .route(
+                "/p2/chat/completions",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        AxumJson(json!({
+                            "id": "chatcmpl-ok-2",
+                            "object": "chat.completion",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "Hello from fallback provider #2" },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28 }
+                        })),
+                    )
+                }),
+            );
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, mock_up).await;
+        });
+
+        let (base, app_token, cancel) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        for (id, path) in [("p_primary", "p1"), ("p_backup", "p2")] {
+            client
+                .post(format!("{base}/api/providers"))
+                .bearer_auth(&app_token)
+                .json(&json!({
+                    "id": id,
+                    "name": id,
+                    "kind": "openai_compat",
+                    "base_url": format!("http://127.0.0.1:{up_port}/{path}"),
+                    "api_key": "sk-mock",
+                    "default_model": "m-fast",
+                    "models": ["m-fast"]
+                }))
+                .send()
+                .await
+                .unwrap();
+        }
+
+        // Create combo/smart-route chaining p_primary -> p_backup
+        let combo_res: Value = client
+            .post(format!("{base}/api/combos"))
+            .bearer_auth(&app_token)
+            .json(&json!({
+                "name": "smart-route",
+                "strategy": "fallback",
+                "entries": [
+                    { "provider_id": "p_primary", "model": "m-fast", "enabled": true },
+                    { "provider_id": "p_backup", "model": "m-fast", "enabled": true }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(combo_res["combo"]["name"], "smart-route");
+
+        // Create Gateway API Key (rzx_...)
+        let key_res: Value = client
+            .post(format!("{base}/api/gateway/keys"))
+            .bearer_auth(&app_token)
+            .json(&json!({ "name": "cursor-test", "rtk_enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let raw_rzx = key_res["raw_key"].as_str().unwrap().to_string();
+        assert!(raw_rzx.starts_with("rzx_"));
+
+        // Verify /v1/models lists combo/smart-route
+        let models_res: Value = client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(&raw_rzx)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(models_res["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "combo/smart-route"));
+
+        // Send Anthropic /v1/messages targeting combo/smart-route -> auto fails over from p1 (429) to p2 (200) & translates!
+        let anth_out: Value = client
+            .post(format!("{base}/v1/messages"))
+            .header("x-api-key", &raw_rzx)
+            .json(&json!({
+                "model": "combo/smart-route",
+                "max_tokens": 256,
+                "messages": [{ "role": "user", "content": "ping" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(anth_out["type"], "message");
+        assert_eq!(anth_out["content"][0]["text"], "Hello from fallback provider #2");
+
+        // Verify request_logs & stats recorded p_backup usage under api_key
+        let stats: Value = client
+            .get(format!("{base}/api/gateway/stats"))
+            .bearer_auth(&app_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stats["stats"]["total_requests"], 1);
+        assert_eq!(stats["stats"]["success_requests"], 1);
+        assert_eq!(stats["stats"]["by_provider"][0]["provider_id"], "p_backup");
+
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn router9_catalog_prioritizes_combos_and_rejects_self_gateway() {
+        let s = crate::models::AppSettings::default();
+        assert_eq!(s.gateway_port, 20130);
+        assert!(s.auto_connect_router9);
+
+        // 1. Mock external 9Router server returning combos + models
+        let ext_app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "object": "list",
+                    "data": [
+                        { "id": "cx/gpt-5.3-codex", "owned_by": "codex" },
+                        { "id": "dexai", "owned_by": "combo" },
+                        { "id": "cc/claude-sonnet-4-5", "owned_by": "claude" }
+                    ]
+                }))
+            }),
+        );
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p1 = l1.local_addr().unwrap().port();
+        let s1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, ext_app).await;
+        });
+
+        let http = reqwest::Client::new();
+        let cat = crate::router9::fetch_router9_catalog(&http, &format!("http://127.0.0.1:{p1}/v1"))
+            .await
+            .unwrap();
+        assert_eq!(cat.combos, vec!["dexai"]);
+        assert_eq!(cat.models[0], "dexai");
+        assert_eq!(cat.models.len(), 3);
+        s1.abort();
+
+        // 2. Mock Ryzex self-gateway header must be rejected to prevent self-loop
+        let self_app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                (
+                    [("x-ryzex-gateway", "1")],
+                    axum::Json(serde_json::json!({ "object": "list", "data": [] })),
+                )
+            }),
+        );
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p2 = l2.local_addr().unwrap().port();
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, self_app).await;
+        });
+        let err = crate::router9::fetch_router9_catalog(&http, &format!("http://127.0.0.1:{p2}/v1"))
+            .await
+            .err()
+            .expect("self-gateway should be rejected")
+            .to_string();
+        assert!(err.contains("Ryzex Gateway เอง"));
+        s2.abort();
+    }
+
+    #[tokio::test]
+    async fn router9_prune_keeps_alive_and_429_removes_dead() {
+        use crate::router9::{classify_model_probe_outcome, prune_router9_models_at, ProbeVerdict};
+        assert_eq!(
+            classify_model_probe_outcome(Some(200), r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+            ProbeVerdict::Alive
+        );
+        assert_eq!(
+            classify_model_probe_outcome(Some(503), r#"{"error":{"message":"[429]: busy"}}"#),
+            ProbeVerdict::RateLimited
+        );
+        assert_eq!(
+            classify_model_probe_outcome(Some(404), r#"{"error":"not found"}"#),
+            ProbeVerdict::Dead
+        );
+
+        let mock = axum::Router::new()
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "data": [
+                            { "id": "alive-model", "owned_by": "ag" },
+                            { "id": "rl-model", "owned_by": "cl" },
+                            { "id": "dead-404", "owned_by": "ag" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let m = body["model"].as_str().unwrap_or("");
+                    match m {
+                        "alive-model" => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "choices": [{ "message": { "content": "hi" } }] })),
+                        ),
+                        "rl-model" => (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(serde_json::json!({ "error": "rate limit" })),
+                        ),
+                        _ => (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({ "error": "not found" })),
+                        ),
+                    }
+                }),
+            );
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(l, mock).await;
+        });
+
+        let store = AppStore::open_in_memory().unwrap();
+        let state = AppState::new(
+            store,
+            "tok_prune".into(),
+            std::env::temp_dir().join("ryzex_prune_test"),
+            0,
+            None,
+        );
+        state
+            .store
+            .upsert_provider(&crate::models::ProviderConfig {
+                id: "router9".into(),
+                name: "9Router (Auto)".into(),
+                kind: "openai_compat".into(),
+                base_url: format!("http://127.0.0.1:{port}/v1"),
+                api_key: "test".into(),
+                default_model: "dead-404".into(),
+                models: vec!["dead-404".into(), "rl-model".into(), "alive-model".into()],
+                enabled: true,
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+
+        let (res, updated) = prune_router9_models_at(
+            &state,
+            &format!("http://127.0.0.1:{port}/v1"),
+            "test",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.tested_count, 3);
+        assert_eq!(res.alive_count, 1);
+        assert_eq!(res.rate_limited_count, 1);
+        assert_eq!(res.removed_count, 1);
+        assert_eq!(res.removed_models, vec!["dead-404"]);
+        // Verified alive models are placed before rate-limited ones
+        assert_eq!(updated.models, vec!["alive-model", "rl-model"]);
+        assert_eq!(updated.default_model, "alive-model");
+        srv.abort();
+    }
+
+    #[test]
+    fn web_tools_and_runtime_checks_registered() {
+        let names: Vec<String> = crate::tools::tool_definitions_openai()
+            .into_iter()
+            .filter_map(|v| v["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(names.contains(&"web_search".to_string()));
+        assert!(names.contains(&"fetch_webpage".to_string()));
+
+        let mcp_names: Vec<String> = crate::mcp_server::mcp_tool_list()
+            .into_iter()
+            .filter_map(|v| v["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(names, mcp_names);
+
+        let loader = crate::roblox_bridge::render_loader_script("http://127.0.0.1:18840", "tok_test");
+        assert!(loader.contains("product.Name"));
+        assert!(loader.contains("local n, v = identifyexecutor()"));
+        assert!(loader.contains("getexecutorname"));
     }
 }

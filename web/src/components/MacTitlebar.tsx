@@ -38,7 +38,7 @@ export function MacTitlebar({
     <>
       <div
         onMouseDown={onDragMouseDown}
-        className="relative z-30 flex h-9 shrink-0 items-center justify-between border-b border-[var(--line)] bg-[var(--side-solid)] px-3.5 select-none"
+        className="relative z-20 flex h-9 shrink-0 items-center justify-between border-b border-[var(--line)] bg-[var(--side-solid)] px-3.5 select-none"
       >
         {/* macOS Traffic Lights */}
         <div className="group flex items-center gap-2">
@@ -93,35 +93,35 @@ export function MacTitlebar({
       {/* Invisible Edge Resize Handles for frameless windowed mode */}
       <div
         onMouseDown={(e) => e.button === 0 && sendWinIpc('win:resize:North')}
-        className="fixed inset-x-2 top-0 z-50 h-1 cursor-n-resize"
+        className="fixed inset-x-2 top-0 z-40 h-1 cursor-n-resize"
       />
       <div
         onMouseDown={(e) => e.button === 0 && sendWinIpc('win:resize:South')}
-        className="fixed inset-x-2 bottom-0 z-50 h-1 cursor-s-resize"
+        className="fixed inset-x-2 bottom-0 z-40 h-1 cursor-s-resize"
       />
       <div
         onMouseDown={(e) => e.button === 0 && sendWinIpc('win:resize:West')}
-        className="fixed inset-y-2 left-0 z-50 w-1 cursor-w-resize"
+        className="fixed inset-y-2 left-0 z-40 w-1 cursor-w-resize"
       />
       <div
         onMouseDown={(e) => e.button === 0 && sendWinIpc('win:resize:East')}
-        className="fixed inset-y-2 right-0 z-50 w-1 cursor-e-resize"
+        className="fixed inset-y-2 right-0 z-40 w-1 cursor-e-resize"
       />
       <div
         onMouseDown={(e) => e.button === 0 && sendWinIpc('win:resize:NorthWest')}
-        className="fixed left-0 top-0 z-50 size-2 cursor-nw-resize"
+        className="fixed left-0 top-0 z-40 size-2 cursor-nw-resize"
       />
       <div
         onMouseDown={(e) => e.button === 0 && sendWinIpc('win:resize:NorthEast')}
-        className="fixed right-0 top-0 z-50 size-2 cursor-ne-resize"
+        className="fixed right-0 top-0 z-40 size-2 cursor-ne-resize"
       />
       <div
         onMouseDown={(e) => e.button === 0 && sendWinIpc('win:resize:SouthWest')}
-        className="fixed bottom-0 left-0 z-50 size-2 cursor-sw-resize"
+        className="fixed bottom-0 left-0 z-40 size-2 cursor-sw-resize"
       />
       <div
         onMouseDown={(e) => e.button === 0 && sendWinIpc('win:resize:SouthEast')}
-        className="fixed bottom-0 right-0 z-50 size-2 cursor-se-resize"
+        className="fixed bottom-0 right-0 z-40 size-2 cursor-se-resize"
       />
     </>
   );

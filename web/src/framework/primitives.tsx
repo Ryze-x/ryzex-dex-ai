@@ -4,6 +4,7 @@ import {
   Copy,
   Download,
   FileCode2,
+  FolderDown,
   Play,
   Terminal,
   WrapText,
@@ -139,7 +140,25 @@ export interface CodeBlockProps {
   showLineNumbers?: boolean;
   canRun?: boolean;
   onRun?: (code: string, filename: string) => void;
+  hasWorkspace?: boolean;
+  onSaveFile?: (code: string, filename: string, mode: 'workspace' | 'save_as') => void;
   className?: string;
+}
+
+function suggestFilenameFromCode(code: string, language: string, explicit?: string): string {
+  if (explicit && explicit.trim()) return explicit.trim();
+  const firstLine = code.split('\n')[0]?.trim() || '';
+  const commentFile = /^--\s*([\w./-]+\.(?:luau?|txt|json|md))$/i.exec(firstLine);
+  if (commentFile) return commentFile[1];
+  const lang = language.toLowerCase();
+  if (lang === 'lua' || lang === 'luau') return 'script.luau';
+  if (lang === 'json') return 'config.json';
+  if (lang === 'ts' || lang === 'typescript') return 'script.ts';
+  if (lang === 'js' || lang === 'javascript') return 'script.js';
+  if (lang === 'rs' || lang === 'rust') return 'main.rs';
+  if (lang === 'py' || lang === 'python') return 'script.py';
+  if (lang === 'md' || lang === 'markdown') return 'notes.md';
+  return 'snippet.txt';
 }
 
 export function CodeBlock({
@@ -149,11 +168,40 @@ export function CodeBlock({
   showLineNumbers = true,
   canRun = false,
   onRun,
+  hasWorkspace = false,
+  onSaveFile,
   className,
 }: CodeBlockProps) {
   const [copied, setCopied] = React.useState(false);
   const [wrapped, setWrapped] = React.useState(false);
+  const [saveOpen, setSaveOpen] = React.useState(false);
+  const [saveName, setSaveName] = React.useState(() =>
+    suggestFilenameFromCode(code, language, filename)
+  );
+  const savePopoverRef = React.useRef<HTMLDivElement>(null);
   const lines = React.useMemo(() => code.replace(/\n$/, '').split('\n'), [code]);
+
+  React.useEffect(() => {
+    setSaveName(suggestFilenameFromCode(code, language, filename));
+  }, [code, language, filename]);
+
+  React.useEffect(() => {
+    if (!saveOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (savePopoverRef.current && !savePopoverRef.current.contains(e.target as Node)) {
+        setSaveOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSaveOpen(false);
+    };
+    window.addEventListener('mousedown', onDoc);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDoc);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [saveOpen]);
 
   const label = filename || language || 'code';
   const isLua = /^(lua|luau)$/i.test(language) || /\.luau?$/i.test(label);
@@ -180,11 +228,11 @@ export function CodeBlock({
   return (
     <div
       className={cn(
-        'overflow-hidden rounded-xl border border-zinc-200 bg-[#141417] text-zinc-100 dark:border-white/[0.08]',
+        'relative rounded-xl border border-zinc-200 bg-[#141417] text-zinc-100 dark:border-white/[0.08]',
         className
       )}
     >
-      <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-[#18181b] px-3.5 py-2">
+      <div className="flex items-center justify-between gap-2 rounded-t-xl border-b border-zinc-800/80 bg-[#18181b] px-3.5 py-2">
         <div className="flex min-w-0 items-center gap-2">
           {language === 'bash' || language === 'sh' ? (
             <Terminal className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
@@ -205,6 +253,62 @@ export function CodeBlock({
               <Play className="size-3" strokeWidth={2} />
               <span>รันใน Roblox</span>
             </button>
+          )}
+          {onSaveFile && (
+            <div ref={savePopoverRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  if (hasWorkspace) {
+                    setSaveOpen((s) => !s);
+                  } else {
+                    onSaveFile(code, saveName || suggestFilenameFromCode(code, language, filename), 'save_as');
+                  }
+                }}
+                title={
+                  hasWorkspace
+                    ? 'บันทึกลงไฟล์ในโฟลเดอร์ที่เชื่อม หรือเลือกที่เก็บเอง'
+                    : 'บันทึกโค้ดนี้ลงไฟล์ในเครื่อง (Save As)'
+                }
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/15 px-2.5 text-[11px] font-medium text-sky-300 transition-colors hover:bg-sky-500/25"
+              >
+                <FolderDown className="size-3.5" strokeWidth={1.9} />
+                <span>ลงไฟล์</span>
+              </button>
+              {saveOpen && (
+                <div className="absolute right-0 top-8 z-40 w-64 rounded-xl border border-zinc-700 bg-[#18181f] p-2.5 shadow-2xl ring-1 ring-black/40 space-y-2">
+                  <div className="text-[11px] font-medium text-zinc-300">ชื่อไฟล์ที่จะบันทึก</div>
+                  <input
+                    type="text"
+                    value={saveName}
+                    onChange={(e) => setSaveName(e.target.value)}
+                    className="h-7 w-full rounded-md border border-zinc-700 bg-zinc-900 px-2 font-mono text-[11px] text-zinc-100 focus:border-sky-500 focus:outline-none"
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSaveFile(code, saveName.trim() || 'script.luau', 'workspace');
+                        setSaveOpen(false);
+                      }}
+                      className="flex-1 rounded-md bg-sky-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
+                    >
+                      ลงโฟลเดอร์ที่เชื่อม
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSaveFile(code, saveName.trim() || 'script.luau', 'save_as');
+                        setSaveOpen(false);
+                      }}
+                      className="rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                    >
+                      Save As...
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           )}
           <button
             type="button"
@@ -240,7 +344,7 @@ export function CodeBlock({
         </div>
       </div>
 
-      <div className="overflow-x-auto py-3 max-h-[420px] overflow-y-auto">
+      <div className="max-h-[420px] overflow-x-auto overflow-y-auto rounded-b-xl py-3">
         <code
           className={cn(
             'block font-mono text-[12.5px] leading-[1.6]',

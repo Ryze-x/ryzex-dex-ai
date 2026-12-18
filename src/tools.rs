@@ -160,6 +160,92 @@ pub fn describe_tool_action(name: &str, args: &Value) -> (String, String) {
             "Updating task plan".into(),
             "Updated task plan".into(),
         ),
+        "list_workspace_files" => {
+            let sub = args["subpath"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("workspace");
+            (
+                format!("Listing files in {sub}"),
+                format!("Listed files in {sub}"),
+            )
+        }
+        "read_workspace_file" => {
+            let p = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("file");
+            (format!("Reading {p}"), format!("Read {p}"))
+        }
+        "write_workspace_file" => {
+            let p = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("file");
+            (
+                format!("Waiting for approval to write {p}"),
+                format!("Wrote {p}"),
+            )
+        }
+        "edit_workspace_file" => {
+            let p = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("file");
+            (
+                format!("Waiting for approval to edit {p}"),
+                format!("Edited {p}"),
+            )
+        }
+        "create_workspace_folder" => {
+            let p = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("folder");
+            (
+                format!("Waiting for approval to create folder {p}"),
+                format!("Created folder {p}"),
+            )
+        }
+        "web_search" => {
+            let q = args["query"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("web");
+            let short = if q.chars().count() > 56 {
+                let cut: String = q.chars().take(56).collect();
+                format!("{cut}...")
+            } else {
+                q.to_string()
+            };
+            (
+                format!("Searching web for \"{short}\""),
+                format!("Searched web for \"{short}\""),
+            )
+        }
+        "fetch_webpage" => {
+            let u = args["url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("webpage");
+            let short = if u.chars().count() > 56 {
+                let cut: String = u.chars().take(56).collect();
+                format!("{cut}...")
+            } else {
+                u.to_string()
+            };
+            (
+                format!("Reading webpage {short}"),
+                format!("Read webpage {short}"),
+            )
+        }
         other => (format!("Running {other}"), format!("Ran {other}")),
     }
 }
@@ -470,6 +556,183 @@ pub fn tool_definitions_openai() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_workspace_files",
+                "description": "List files and folders inside the local workspace directory linked to this chat (read-only, no approval needed).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "subpath": {
+                            "type": "string",
+                            "description": "Optional relative subfolder inside the linked workspace"
+                        },
+                        "max_depth": {
+                            "type": "integer",
+                            "description": "Max folder depth 1-5 (default 3)"
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_workspace_file",
+                "description": "Read a text/script file (.lua, .luau, .json, .md, etc.) inside the linked local workspace directory (read-only, no approval needed).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative file path inside the linked workspace"
+                        },
+                        "start_line": {
+                            "type": "integer",
+                            "description": "Optional 1-based start line"
+                        },
+                        "end_line": {
+                            "type": "integer",
+                            "description": "Optional 1-based end line (inclusive)"
+                        }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "write_workspace_file",
+                "description": "Create or overwrite a script/file on the user's disk outside the chat. Automatically triggers an interactive approval card for the user (allowing them to approve, pick a folder, trust the linked folder, or deny) unless auto-write is enabled for the linked workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative filename or path (e.g. 'scripts/auto_farm.luau' or 'hub.lua')"
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Full text content to write to the file"
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Short explanation shown to the user in the approval prompt"
+                        },
+                        "create_dirs": {
+                            "type": "boolean",
+                            "description": "Create missing parent subdirectories if needed (default true)"
+                        }
+                    },
+                    "required": ["path", "content"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "edit_workspace_file",
+                "description": "Replace an exact text snippet inside an existing file in the linked workspace, showing a unified diff in the user's approval prompt before saving.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative path to the existing file"
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "Exact existing snippet to replace"
+                        },
+                        "replacement": {
+                            "type": "string",
+                            "description": "Replacement text"
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Short explanation shown to the user in the approval prompt"
+                        }
+                    },
+                    "required": ["path", "target", "replacement"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "create_workspace_folder",
+                "description": "Create a new folder inside the workspace (triggers user approval prompt unless auto-write is enabled).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative folder path to create (e.g. 'modules/ui')"
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Short explanation shown to the user in the approval prompt"
+                        }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Search the public web for Roblox game mechanics, PlaceId info, executor compatibility/UNC quirks, Luau API docs, or unfamiliar scripts/errors when local snapshot/runtime data is not enough.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search query keywords (English or Thai)"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Number of results to return, 1-8 (default 5)"
+                        },
+                        "site": {
+                            "type": "string",
+                            "description": "Optional domain filter (e.g. 'create.roblox.com', 'devforum.roblox.com', 'github.com')"
+                        }
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "fetch_webpage",
+                "description": "Fetch and read readable text content from a public http/https webpage (e.g. a URL returned by web_search, documentation page, or raw script/wiki page).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "Public http:// or https:// URL to read"
+                        },
+                        "max_chars": {
+                            "type": "integer",
+                            "description": "Maximum characters to return, 500-20000 (default 10000)"
+                        }
+                    },
+                    "required": ["url"],
+                    "additionalProperties": false
+                }
+            }
+        }),
     ]
 }
 
@@ -512,6 +775,64 @@ pub async fn execute_tool(
         "use_skill" => tool_use_skill(state, args),
         "update_plan" => tool_update_plan(args),
         "run_luau_probe" => tool_run_luau_probe(state, chat_id, args, cancel).await,
+        "list_workspace_files" => tool_list_workspace_files(state, chat_id, args),
+        "read_workspace_file" => tool_read_workspace_file(state, chat_id, args),
+        "write_workspace_file" => {
+            let path = args["path"].as_str().unwrap_or("").trim();
+            let content = args["content"].as_str().unwrap_or("");
+            let reason = args["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("บันทึกสคริปต์ลงไฟล์");
+            let create_dirs = args["create_dirs"].as_bool().unwrap_or(true);
+            crate::workspace_fs::execute_write_file_tool(
+                state,
+                chat_id,
+                &req.id,
+                path,
+                content,
+                reason,
+                create_dirs,
+                cancel,
+            )
+            .await
+        }
+        "edit_workspace_file" => {
+            let path = args["path"].as_str().unwrap_or("").trim();
+            let target = args["target"].as_str().unwrap_or("");
+            let replacement = args["replacement"].as_str().unwrap_or("");
+            let reason = args["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("แก้ไขไฟล์ในโฟลเดอร์งาน");
+            crate::workspace_fs::execute_edit_file_tool(
+                state,
+                chat_id,
+                &req.id,
+                path,
+                target,
+                replacement,
+                reason,
+                cancel,
+            )
+            .await
+        }
+        "create_workspace_folder" => {
+            let path = args["path"].as_str().unwrap_or("").trim();
+            let reason = args["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("สร้างโฟลเดอร์ใหม่");
+            crate::workspace_fs::execute_create_folder_tool(
+                state, chat_id, &req.id, path, reason, cancel,
+            )
+            .await
+        }
+        "web_search" => crate::web_tools::execute_web_search(args).await,
+        "fetch_webpage" => crate::web_tools::execute_fetch_webpage(args).await,
         other => (
             false,
             format!("ไม่รู้จัก tool '{other}'"),
@@ -694,16 +1015,31 @@ fn tool_get_session_info(state: &AppState, chat_id: &str) -> (bool, String, Valu
         .unwrap_or(0);
     let hb_age = heartbeat_age_secs(chat.last_heartbeat_at.as_deref());
     let bridge_live = chat.connected && hb_age.map(|s| s <= STALE_BRIDGE_SECS).unwrap_or(false);
+    let game_name = chat.game.as_ref().map(|g| g.name.as_str()).filter(|s| !s.is_empty()).unwrap_or("Roblox");
+    let exec_label = if chat.executor.trim().is_empty() {
+        "ไม่ทราบตัวรัน"
+    } else {
+        chat.executor.trim()
+    };
+    let game_url = chat
+        .game
+        .as_ref()
+        .and_then(|g| g.place_id.trim().parse::<u64>().ok())
+        .filter(|&pid| pid > 0)
+        .map(|pid| format!("https://www.roblox.com/games/{pid}"));
     let summary = if bridge_live {
         format!(
-            "เชื่อมต่ออยู่: {} ({} nodes)",
-            chat.game.as_ref().map(|g| g.name.as_str()).unwrap_or("Roblox"),
+            "เชื่อมต่ออยู่: {} · ตัวรัน {} ({} nodes)",
+            game_name,
+            exec_label,
             chat.instance_count
         )
     } else if chat.connected {
         format!(
-            "สัญญาณ Roblox ขาดไป {} วินาทีแล้ว (ใช้ Snapshot เดิมได้ {} nodes)",
+            "สัญญาณ Roblox ขาดไป {} วินาทีแล้ว ({} · ตัวรัน {} · ใช้ Snapshot เดิมได้ {} nodes)",
             hb_age.unwrap_or(0),
+            game_name,
+            exec_label,
             chat.instance_count
         )
     } else {
@@ -718,6 +1054,7 @@ fn tool_get_session_info(state: &AppState, chat_id: &str) -> (bool, String, Valu
             "heartbeat_age_seconds": hb_age,
             "session_code": chat.session_code,
             "executor": chat.executor,
+            "game_url": game_url,
             "connected_at": chat.connected_at,
             "last_heartbeat_at": chat.last_heartbeat_at,
             "snapshot_updated_at": chat.snapshot_updated_at,
@@ -2138,9 +2475,50 @@ if Drawing ~= nil and type(Drawing) == "table" and type(Drawing.new) == "functio
 end
 
 local execName = nil
+local execVersion = nil
 if type(identifyexecutor) == "function" then
-  local okEx, nm = pcall(identifyexecutor)
+  local okEx, nm, ver = pcall(identifyexecutor)
+  if okEx and nm ~= nil then
+    execName = tostring(nm)
+    if ver ~= nil and tostring(ver) ~= "" and tostring(ver) ~= execName then
+      execVersion = tostring(ver)
+    end
+  end
+elseif type(getexecutorname) == "function" then
+  local okEx, nm = pcall(getexecutorname)
   if okEx and nm ~= nil then execName = tostring(nm) end
+elseif type(get_executor_name) == "function" then
+  local okEx, nm = pcall(get_executor_name)
+  if okEx and nm ~= nil then execName = tostring(nm) end
+else
+  local rsSvc = svc("RunService")
+  if rsSvc then
+    local okSt, isSt = pcall(function() return rsSvc:IsStudio() end)
+    if okSt and isSt then execName = "Roblox Studio" end
+  end
+end
+
+local liveGameInfo = {
+  name = safeGet(game, "Name", ""),
+  placeId = tostring(safeGet(game, "PlaceId", 0)),
+  gameId = tostring(safeGet(game, "GameId", 0)),
+  jobId = tostring(safeGet(game, "JobId", "")),
+  placeVersion = tonumber(safeGet(game, "PlaceVersion", 0)) or 0,
+  creator = "",
+}
+do
+  local mps = svc("MarketplaceService")
+  if mps and tonumber(liveGameInfo.placeId) and tonumber(liveGameInfo.placeId) > 0 then
+    local okP, prod = pcall(function() return mps:GetProductInfo(tonumber(liveGameInfo.placeId)) end)
+    if okP and type(prod) == "table" then
+      if prod.Name and tostring(prod.Name) ~= "" then
+        liveGameInfo.name = tostring(prod.Name)
+      end
+      if prod.Creator and prod.Creator.Name then
+        liveGameInfo.creator = tostring(prod.Creator.Name)
+      end
+    end
+  end
 end
 
 local caps = {
@@ -2149,24 +2527,51 @@ local caps = {
   readfile = type(readfile),
   writefile = type(writefile),
   isfolder = type(isfolder),
-  request = type(request),
+  request = type(request or http_request or (syn and syn.request) or (http and http.request)),
   getgc = type(getgc),
   getloadedmodules = type(getloadedmodules),
   getgenv = type(getgenv),
+  getrenv = type(getrenv),
   mousemoverel = type(mousemoverel),
   fireproximityprompt = type(fireproximityprompt),
   fireclickdetector = type(fireclickdetector),
   firetouchinterest = type(firetouchinterest),
+  firesignal = type(firesignal),
+  replicatesignal = type(replicatesignal),
   cloneref = type(cloneref),
   setclipboard = type(setclipboard),
   hookmetamethod = type(hookmetamethod),
+  hookfunction = type(hookfunction),
   getnamecallmethod = type(getnamecallmethod),
+  newcclosure = type(newcclosure),
+  checkcaller = type(checkcaller),
+  getrawmetatable = type(getrawmetatable),
+  setreadonly = type(setreadonly),
+  decompile = type(decompile),
   syn = type(syn),
   identifyexecutor = execName,
+  executorVersion = execVersion,
 }
+
+local supportedFunctions = {}
+local missingFunctions = {}
+for k, v in pairs(caps) do
+  if k ~= "identifyexecutor" and k ~= "executorVersion" and k ~= "syn" then
+    if v == "function" or v == "table" then
+      table.insert(supportedFunctions, k)
+    else
+      table.insert(missingFunctions, k)
+    end
+  end
+end
+table.sort(supportedFunctions)
+table.sort(missingFunctions)
 
 return HttpService:JSONEncode({
   ok = true,
+  game = liveGameInfo,
+  executorName = execName,
+  executorVersion = execVersion,
   camera = camInfo,
   guiInset = guiInset,
   input = inputInfo,
@@ -2177,6 +2582,8 @@ return HttpService:JSONEncode({
   guiContainers = guiContainers,
   drawingTypes = drawingTypes,
   capabilities = caps,
+  supportedFunctions = supportedFunctions,
+  missingFunctions = missingFunctions,
 })"##
     .to_string();
 
@@ -2501,4 +2908,92 @@ return __unpack(__raw, 2, __raw.n)"##;
     out.push_str(clean);
     out.push_str(epilogue);
     (out, preamble_lines)
+}
+
+fn tool_list_workspace_files(state: &AppState, chat_id: &str, args: &Value) -> (bool, String, Value) {
+    let Some((chat, _)) = state.store.get_chat(chat_id).ok().flatten() else {
+        return (
+            false,
+            "ไม่พบแชท".into(),
+            json!({ "ok": false, "error": "chat not found" }),
+        );
+    };
+    let Some(dir_str) = chat
+        .workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            false,
+            "ยังไม่ได้เชื่อมโฟลเดอร์กับแชทนี้".into(),
+            json!({ "ok": false, "error": "no workspace directory linked" }),
+        );
+    };
+    let subpath = args["subpath"].as_str();
+    let max_depth = args["max_depth"].as_u64().unwrap_or(3) as usize;
+    match crate::workspace_fs::list_workspace_tree(
+        std::path::Path::new(dir_str),
+        subpath,
+        max_depth,
+        200,
+    ) {
+        Ok(val) => {
+            let count = val["count"].as_u64().unwrap_or(0);
+            (true, format!("พบ {count} รายการในโฟลเดอร์งาน"), val)
+        }
+        Err(e) => (
+            false,
+            format!("อ่านรายการไฟล์ไม่สำเร็จ: {e}"),
+            json!({ "ok": false, "error": e.to_string() }),
+        ),
+    }
+}
+
+fn tool_read_workspace_file(state: &AppState, chat_id: &str, args: &Value) -> (bool, String, Value) {
+    let Some((chat, _)) = state.store.get_chat(chat_id).ok().flatten() else {
+        return (
+            false,
+            "ไม่พบแชท".into(),
+            json!({ "ok": false, "error": "chat not found" }),
+        );
+    };
+    let Some(dir_str) = chat
+        .workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            false,
+            "ยังไม่ได้เชื่อมโฟลเดอร์กับแชทนี้".into(),
+            json!({ "ok": false, "error": "no workspace directory linked" }),
+        );
+    };
+    let path = args["path"].as_str().unwrap_or("").trim();
+    if path.is_empty() {
+        return (
+            false,
+            "ต้องระบุ path ของไฟล์".into(),
+            json!({ "ok": false, "error": "missing path" }),
+        );
+    }
+    let start_line = args["start_line"].as_u64().map(|n| n as usize);
+    let end_line = args["end_line"].as_u64().map(|n| n as usize);
+    match crate::workspace_fs::read_workspace_text(
+        std::path::Path::new(dir_str),
+        path,
+        start_line,
+        end_line,
+    ) {
+        Ok(val) => {
+            let lines = val["total_lines"].as_u64().unwrap_or(0);
+            (true, format!("อ่าน {path} ({lines} บรรทัด)"), val)
+        }
+        Err(e) => (
+            false,
+            format!("อ่านไฟล์ไม่สำเร็จ: {e}"),
+            json!({ "ok": false, "error": e.to_string() }),
+        ),
+    }
 }

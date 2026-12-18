@@ -40,8 +40,27 @@ export interface ChatSummary {
   instance_count: number;
   accessible_services: number;
   total_services: number;
+  workspace_dir?: string | null;
+  workspace_write_policy?: 'ask' | 'auto_workspace' | 'deny';
   created_at: string;
   updated_at: string;
+}
+
+export interface FileApprovalPayload {
+  approval_id: string;
+  chat_id: string;
+  tool_call_id: string;
+  action: 'write_file' | 'edit_file' | 'create_folder' | string;
+  requested_path: string;
+  resolved_path: string;
+  workspace_dir?: string | null;
+  exists: boolean;
+  is_new_folder: boolean;
+  reason: string;
+  content_preview: string;
+  diff_preview?: string | null;
+  bytes: number;
+  created_at: string;
 }
 
 export interface PlanStep {
@@ -170,6 +189,134 @@ export interface AppSettings {
   include_snapshot_in_prompt: boolean;
   custom_system_prompt: string;
   custom_system_prompt_mode: 'prepend' | 'replace';
+  account_rotation_strategy?: 'priority' | 'round_robin';
+  auto_start_router9?: boolean;
+  auto_connect_router9?: boolean;
+  gateway_port?: number;
+  gateway_auto_start?: boolean;
+  rtk_enabled?: boolean;
+  gateway_require_auth?: boolean;
+}
+
+export interface ComboEntry {
+  provider_id: string;
+  model: string;
+  weight?: number;
+  enabled: boolean;
+}
+
+export interface ComboRecord {
+  id: string;
+  name: string;
+  strategy: 'fallback' | 'round_robin' | string;
+  entries: ComboEntry[];
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GatewayApiKeyPublic {
+  id: string;
+  name: string;
+  key_prefix: string;
+  encrypted: boolean;
+  rtk_enabled: boolean;
+  enabled: boolean;
+  total_requests: number;
+  total_tokens: number;
+  saved_tokens: number;
+  created_at: string;
+  last_used_at?: string | null;
+}
+
+export interface RequestLogRecord {
+  id: string;
+  source: string;
+  api_format: string;
+  combo_name?: string | null;
+  provider_id: string;
+  account_id?: string | null;
+  model: string;
+  status_code: number;
+  stream: boolean;
+  input_tokens: number;
+  output_tokens: number;
+  saved_tokens: number;
+  latency_ms: number;
+  error_text: string;
+  created_at: string;
+}
+
+export interface GatewayStatsSummary {
+  total_requests: number;
+  success_requests: number;
+  error_requests: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_saved_tokens: number;
+  avg_latency_ms: number;
+  by_provider: Array<{
+    provider_id: string;
+    requests: number;
+    errors: number;
+    tokens: number;
+    saved_tokens: number;
+  }>;
+}
+
+export interface ConnectedToolView {
+  tool: string;
+  label: string;
+  config_path: string;
+  configured: boolean;
+  base_url: string;
+  masked_key: string;
+  model: string;
+  has_backup: boolean;
+}
+
+export interface CatalogData {
+  provider_presets: Array<{
+    id: string;
+    name: string;
+    kind: 'openai_compat' | 'anthropic' | 'ollama';
+    base_url: string;
+    default_model: string;
+    subtitle: string;
+  }>;
+  skill_templates: Array<{
+    id: string;
+    name: string;
+    description: string;
+    always_active: boolean;
+    content: string;
+  }>;
+  cli_account_targets?: Array<{ id: string; label: string }>;
+}
+
+export interface AiAccountPublic {
+  id: string;
+  provider_id: string;
+  label: string;
+  auth_kind: 'cli_profile' | 'oauth_key' | 'api_key' | string;
+  has_secret: boolean;
+  encrypted: boolean;
+  profile_dir: string;
+  profile_logged_in: boolean;
+  account_hint: string;
+  priority: number;
+  enabled: boolean;
+  status: 'active' | 'cooldown' | 'error' | 'disabled' | string;
+  rate_limited_until?: string | null;
+  cooldown_remaining_secs: number;
+  backoff_level: number;
+  model_locks: Record<string, string>;
+  success_count: number;
+  error_count: number;
+  last_used_at?: string | null;
+  last_error: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface OpenCodeStatus {
@@ -183,12 +330,51 @@ export interface OpenCodeStatus {
   error?: string | null;
 }
 
+export interface CliAgentStatus {
+  id: string;
+  name: string;
+  vendor: string;
+  binary_name: string;
+  available: boolean;
+  logged_in_hint: boolean;
+  binary_path: string;
+  version: string;
+  login_command: string;
+  install_command: string;
+  models: string[];
+  default_model: string;
+  mcp_supported: boolean;
+}
+
+export interface Router9Status {
+  installed: boolean;
+  running: boolean;
+  managed: boolean;
+  synced?: boolean;
+  synced_count?: number;
+  binary_path: string;
+  base_url: string;
+  dashboard_url: string;
+  models: string[];
+  matched_models: string[];
+  combos?: string[];
+  error?: string | null;
+}
+
 export interface BootstrapPayload {
   chats: ChatSummary[];
   providers: ProviderConfig[];
+  accounts?: AiAccountPublic[];
   skills?: SkillRecord[];
+  combos?: ComboRecord[];
+  gateway_keys?: GatewayApiKeyPublic[];
+  gateway_stats?: GatewayStatsSummary;
+  connected_tools?: ConnectedToolView[];
+  catalog?: CatalogData;
   settings: AppSettings;
   opencode: OpenCodeStatus;
+  cli_agents?: CliAgentStatus[];
+  router9?: Router9Status;
   server: {
     port: number;
     base_url: string;

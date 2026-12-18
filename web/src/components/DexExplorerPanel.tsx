@@ -6,8 +6,11 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  ExternalLink,
   FileCode2,
+  FileText,
   Folder,
+  FolderOpen,
   Globe,
   Layers,
   Network,
@@ -17,16 +20,25 @@ import {
   Volume2,
 } from 'lucide-react';
 import { Button, cn, copyText } from '../framework/primitives';
-import { formatClockTime } from '../lib/api';
+import { apiFetch, formatClockTime } from '../lib/api';
 import type { ChatSummary, DexNode, SnapshotData } from '../types/app';
+
+interface WorkspaceEntry {
+  path: string;
+  name: string;
+  kind: 'dir' | 'file';
+  size: number;
+}
 
 interface DexExplorerPanelProps {
   chat: ChatSummary;
   snapshot?: SnapshotData | null;
   width: number;
   scanning: boolean;
+  workspaceFilesVersion?: number;
   onScan: () => void;
   onAskAiAboutNode: (node: DexNode) => void;
+  onAskAiAboutFile?: (relPath: string) => void;
 }
 
 function getClassIcon(className: string) {
@@ -87,18 +99,67 @@ export function DexExplorerPanel({
   snapshot,
   width,
   scanning,
+  workspaceFilesVersion = 0,
   onScan,
   onAskAiAboutNode,
+  onAskAiAboutFile,
 }: DexExplorerPanelProps) {
+  const [panelTab, setPanelTab] = React.useState<'dex' | 'files'>('dex');
   const [search, setSearch] = React.useState('');
   const [classFilter, setClassFilter] = React.useState('');
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set(['0:Workspace']));
   const [selected, setSelected] = React.useState<{ key: string; node: DexNode } | null>(null);
   const [copiedPath, setCopiedPath] = React.useState(false);
 
+  // Workspace files tab state
+  const [wsEntries, setWsEntries] = React.useState<WorkspaceEntry[]>([]);
+  const [wsLoading, setWsLoading] = React.useState(false);
+  const [selectedFile, setSelectedFile] = React.useState<{
+    path: string;
+    content: string;
+    total_lines: number;
+  } | null>(null);
+
+  const loadWorkspaceFiles = React.useCallback(async () => {
+    if (!chat.workspace_dir) {
+      setWsEntries([]);
+      setSelectedFile(null);
+      return;
+    }
+    setWsLoading(true);
+    try {
+      const res = await apiFetch<{ entries?: WorkspaceEntry[] }>(
+        `/api/chats/${chat.id}/workspace/files`
+      );
+      setWsEntries(res.entries || []);
+    } catch {
+      setWsEntries([]);
+    } finally {
+      setWsLoading(false);
+    }
+  }, [chat.id, chat.workspace_dir]);
+
   React.useEffect(() => {
     setSelected(null);
+    setSelectedFile(null);
   }, [chat.id]);
+
+  React.useEffect(() => {
+    if (panelTab === 'files') {
+      void loadWorkspaceFiles();
+    }
+  }, [panelTab, loadWorkspaceFiles, workspaceFilesVersion]);
+
+  const handlePreviewFile = async (relPath: string) => {
+    try {
+      const res = await apiFetch<{ path: string; content: string; total_lines: number }>(
+        `/api/chats/${chat.id}/workspace/file?path=${encodeURIComponent(relPath)}`
+      );
+      setSelectedFile(res);
+    } catch {
+      setSelectedFile(null);
+    }
+  };
 
   const classNames = React.useMemo(() => collectClassNames(snapshot), [snapshot]);
 
@@ -206,67 +267,213 @@ export function DexExplorerPanel({
     >
       {/* Header */}
       <div className="border-b border-[var(--line)] p-3.5 space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Network className="size-4 text-emerald-400" strokeWidth={2} />
-            <span className="text-sm font-semibold text-[var(--text)]">DEX Explorer</span>
-          </div>
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={onScan}
-            disabled={!chat.connected || scanning}
-            className="h-7.5 px-2.5"
+        {/* Mode Switcher: DEX Explorer vs Local Workspace Files */}
+        <div className="flex items-center gap-1 rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] p-0.5">
+          <button
+            type="button"
+            onClick={() => setPanelTab('dex')}
+            className={cn(
+              'flex flex-1 items-center justify-center gap-1.5 rounded-md py-1 text-xs font-medium transition-colors',
+              panelTab === 'dex'
+                ? 'bg-[var(--panel-subtle)] text-[var(--text)]'
+                : 'text-[var(--faint)] hover:text-[var(--text)]'
+            )}
           >
-            <RefreshCw className={cn('size-3', scanning && 'animate-spin')} />
-            <span>สแกนใหม่</span>
-          </Button>
-        </div>
-
-        {/* Stats pills */}
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-          <span className="rounded-full border border-[var(--line-strong)] bg-[var(--panel)] px-2.5 py-0.5 font-mono tabular-nums text-[var(--text)]">
-            {totalInstances.toLocaleString()} instances
-          </span>
-          <span className="rounded-full border border-[var(--line-strong)] bg-[var(--panel)] px-2.5 py-0.5 font-mono tabular-nums text-[var(--muted)]">
-            เข้าถึงได้ {accServices}/{totalServices} services
-          </span>
-        </div>
-        <div className="text-[11px] tabular-nums text-[var(--faint)]">
-          อัปเดตล่าสุด {formatClockTime(chat.snapshot_updated_at)}
-        </div>
-
-        {/* Search + ClassName Filter */}
-        <div className="space-y-2 pt-0.5">
-          <div className="relative">
-            <Search
-              className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-[var(--faint)]"
-              strokeWidth={1.75}
-            />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="ค้นหา Instance / ClassName / Path..."
-              className="h-8.5 w-full rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] pl-8 pr-3 text-xs text-[var(--text)] placeholder:text-[var(--faint)] focus:border-[var(--accent)] focus:outline-none"
-            />
-          </div>
-
-          <select
-            value={classFilter}
-            onChange={(e) => setClassFilter(e.target.value)}
-            className="h-8.5 w-full rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+            <Network className="size-3.5 text-emerald-400" />
+            <span>DEX Explorer</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setPanelTab('files')}
+            className={cn(
+              'flex flex-1 items-center justify-center gap-1.5 rounded-md py-1 text-xs font-medium transition-colors',
+              panelTab === 'files'
+                ? 'bg-[var(--panel-subtle)] text-[var(--text)]'
+                : 'text-[var(--faint)] hover:text-[var(--text)]'
+            )}
           >
-            <option value="">ทุก ClassName</option>
-            {classNames.map((cnName) => (
-              <option key={cnName} value={cnName}>
-                {cnName}
-              </option>
-            ))}
-          </select>
+            <FolderOpen className="size-3.5 text-sky-400" />
+            <span>ไฟล์งาน</span>
+          </button>
         </div>
+
+        {panelTab === 'dex' ? (
+          <>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Network className="size-4 text-emerald-400" strokeWidth={2} />
+                <span className="text-sm font-semibold text-[var(--text)]">DEX Explorer</span>
+              </div>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={onScan}
+                disabled={!chat.connected || scanning}
+                className="h-7.5 px-2.5"
+              >
+                <RefreshCw className={cn('size-3', scanning && 'animate-spin')} />
+                <span>สแกนใหม่</span>
+              </Button>
+            </div>
+
+            {/* Stats pills */}
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="rounded-full border border-[var(--line-strong)] bg-[var(--panel)] px-2.5 py-0.5 font-mono tabular-nums text-[var(--text)]">
+                {totalInstances.toLocaleString()} instances
+              </span>
+              <span className="rounded-full border border-[var(--line-strong)] bg-[var(--panel)] px-2.5 py-0.5 font-mono tabular-nums text-[var(--muted)]">
+                เข้าถึงได้ {accServices}/{totalServices} services
+              </span>
+            </div>
+            <div className="text-[11px] tabular-nums text-[var(--faint)]">
+              อัปเดตล่าสุด {formatClockTime(chat.snapshot_updated_at)}
+            </div>
+
+            {/* Search + ClassName Filter */}
+            <div className="space-y-2 pt-0.5">
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-[var(--faint)]"
+                  strokeWidth={1.75}
+                />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="ค้นหา Instance / ClassName / Path..."
+                  className="h-8.5 w-full rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] pl-8 pr-3 text-xs text-[var(--text)] placeholder:text-[var(--faint)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+
+              <select
+                value={classFilter}
+                onChange={(e) => setClassFilter(e.target.value)}
+                className="h-8.5 w-full rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+              >
+                <option value="">ทุก ClassName</option>
+                {classNames.map((cnName) => (
+                  <option key={cnName} value={cnName}>
+                    {cnName}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </>
+        ) : (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[var(--text)]">
+                ไฟล์ในโฟลเดอร์งาน ({wsEntries.length})
+              </span>
+              <div className="flex items-center gap-1">
+                {chat.workspace_dir && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void apiFetch('/api/shell/open-path', {
+                        method: 'POST',
+                        body: JSON.stringify({ path: chat.workspace_dir }),
+                      })
+                    }
+                    title="เปิดโฟลเดอร์ใน Explorer"
+                    className="grid size-7 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--panel-subtle)] hover:text-[var(--text)]"
+                  >
+                    <ExternalLink className="size-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void loadWorkspaceFiles()}
+                  title="รีเฟรชรายการไฟล์"
+                  className="grid size-7 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--panel-subtle)] hover:text-[var(--text)]"
+                >
+                  <RefreshCw className={cn('size-3.5', wsLoading && 'animate-spin')} />
+                </button>
+              </div>
+            </div>
+            <div className="truncate rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2 py-1 font-mono text-[10.5px] text-[var(--faint)]">
+              {chat.workspace_dir || 'ยังไม่ได้เชื่อมโฟลเดอร์ (กดปุ่ม โฟลเดอร์ ด้านบน)'}
+            </div>
+          </div>
+        )}
       </div>
 
+      {panelTab === 'files' ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="flex-1 overflow-y-auto px-2 py-2">
+            {!chat.workspace_dir ? (
+              <div className="px-3 py-8 text-center text-xs text-[var(--faint)]">
+                กดปุ่ม <b>โฟลเดอร์</b> บนหัวแชทเพื่อเชื่อมโฟลเดอร์ แล้วไฟล์ที่ AI เขียนจะแสดงแบบเรียลไทม์ตรงนี้
+              </div>
+            ) : wsEntries.length === 0 ? (
+              <div className="px-3 py-8 text-center text-xs text-[var(--faint)]">
+                {wsLoading ? 'กำลังโหลดไฟล์...' : 'โฟลเดอร์นี้ยังไม่มีไฟล์'}
+              </div>
+            ) : (
+              <div className="space-y-0.5">
+                {wsEntries.map((ent) => {
+                  const isSel = selectedFile?.path === ent.path;
+                  return (
+                    <button
+                      key={ent.path}
+                      type="button"
+                      onClick={() => {
+                        if (ent.kind === 'file') void handlePreviewFile(ent.path);
+                      }}
+                      className={cn(
+                        'flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors',
+                        isSel
+                          ? 'bg-sky-500/15 text-sky-200'
+                          : 'text-[var(--text)] hover:bg-[var(--panel-subtle)]'
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        {ent.kind === 'dir' ? (
+                          <Folder className="size-3.5 shrink-0 text-amber-400" />
+                        ) : /\.(luau?|ts|tsx|js|rs|py|json)$/i.test(ent.name) ? (
+                          <FileCode2 className="size-3.5 shrink-0 text-sky-300" />
+                        ) : (
+                          <FileText className="size-3.5 shrink-0 text-zinc-400" />
+                        )}
+                        <span className="truncate font-mono text-[11.5px]">{ent.path}</span>
+                      </span>
+                      {ent.kind === 'file' && (
+                        <span className="shrink-0 font-mono text-[10px] text-[var(--faint)]">
+                          {ent.size < 1024 ? `${ent.size}B` : `${(ent.size / 1024).toFixed(1)}K`}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {selectedFile && (
+            <div className="border-t border-[var(--line)] bg-[var(--panel)] p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-mono text-[11px] font-semibold text-sky-300">
+                  {selectedFile.path} ({selectedFile.total_lines} บรรทัด)
+                </span>
+                {onAskAiAboutFile && (
+                  <button
+                    type="button"
+                    onClick={() => onAskAiAboutFile(selectedFile.path)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[10.5px] font-medium text-sky-200 hover:bg-sky-500/25"
+                  >
+                    <Sparkles className="size-3" />
+                    <span>ให้ AI แก้ไฟล์นี้</span>
+                  </button>
+                )}
+              </div>
+              <pre className="max-h-48 overflow-auto rounded-lg border border-zinc-800 bg-[#121216] p-2 font-mono text-[10.5px] leading-relaxed text-zinc-200 select-text">
+                {selectedFile.content}
+              </pre>
+            </div>
+          )}
+        </div>
+      ) : (
+      <>
       {/* Tree View */}
       <div className="flex-1 overflow-y-auto px-2 py-2">
         {serviceNodes.length > 0 ? (
@@ -340,6 +547,8 @@ export function DexExplorerPanel({
           </div>
         )}
       </div>
+      </>
+      )}
     </aside>
   );
 }

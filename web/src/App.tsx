@@ -26,14 +26,22 @@ import type {
   AppSettings,
   AttachmentItem,
   BootstrapPayload,
+  CatalogData,
   ChatDetail,
   ChatSummary,
+  CliAgentStatus,
+  ComboRecord,
+  ConnectedToolView,
   DexNode,
+  FileApprovalPayload,
+  GatewayApiKeyPublic,
+  GatewayStatsSummary,
   MessageRecord,
   OpenCodeStatus,
   PlanStep,
   ProviderConfig,
   RobloxCommand,
+  Router9Status,
   SkillRecord,
   SnapshotData,
   ToolCallActivity,
@@ -41,8 +49,11 @@ import type {
 import { AgentActivityTimeline } from './components/AgentActivityTimeline';
 import { ChatSidebar } from './components/ChatSidebar';
 import { ConnectionCard } from './components/ConnectionCard';
+import { DeleteChatModal } from './components/DeleteChatModal';
 import { DexExplorerPanel } from './components/DexExplorerPanel';
+import { FileApprovalCard } from './components/FileApprovalCard';
 import { MacTitlebar } from './components/MacTitlebar';
+import { WorkspacePicker } from './components/WorkspacePicker';
 import { MarkdownMessage } from './components/MarkdownMessage';
 import { ModelPicker } from './components/ModelPicker';
 import { SkillPicker } from './components/SkillPicker';
@@ -55,10 +66,10 @@ import {
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 
 const QUICK_PROMPTS = [
-  'วิเคราะห์โครงสร้าง Map และสรุปโซนสำคัญในเกมนี้',
+  'เช็คชื่อเกม, Place ID, ชื่อตัวรัน (Executor) และฟังก์ชันที่รองรับทั้งหมดตอนนี้',
+  'สแกนโครงสร้างเกม (Map / Workspace / Remotes) และค้นหาข้อมูลระบบเกมนี้จากเว็บ',
   'ตรวจสอบ Services, Folders และจุดสำคัญใน Workspace',
-  'สร้างสคริปต์ UI แสดงสถานะและพิกัดผู้เล่นแบบเรียลไทม์',
-  'ช่วยเขียนสคริปต์ Luau ตรวจสอบ Instance ใน ReplicatedStorage',
+  'เช็คความสามารถตัวรัน แล้วสร้างสคริปต์ UI แสดงสถานะและพิกัดผู้เล่นแบบเรียลไทม์',
 ];
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -77,6 +88,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   include_snapshot_in_prompt: true,
   custom_system_prompt: '',
   custom_system_prompt_mode: 'prepend',
+  auto_connect_router9: true,
+  gateway_port: 20130,
 };
 
 const DEFAULT_OPENCODE: OpenCodeStatus = {
@@ -115,8 +128,15 @@ export function App() {
   const [detail, setDetail] = React.useState<ChatDetail | null>(null);
   const [providers, setProviders] = React.useState<ProviderConfig[]>([]);
   const [skills, setSkills] = React.useState<SkillRecord[]>([]);
+  const [combos, setCombos] = React.useState<ComboRecord[]>([]);
+  const [gatewayKeys, setGatewayKeys] = React.useState<GatewayApiKeyPublic[]>([]);
+  const [gatewayStats, setGatewayStats] = React.useState<GatewayStatsSummary | null>(null);
+  const [connectedTools, setConnectedTools] = React.useState<ConnectedToolView[]>([]);
+  const [catalog, setCatalog] = React.useState<CatalogData | null>(null);
   const [settings, setSettings] = React.useState<AppSettings>(DEFAULT_SETTINGS);
   const [opencode, setOpencode] = React.useState<OpenCodeStatus>(DEFAULT_OPENCODE);
+  const [cliAgents, setCliAgents] = React.useState<CliAgentStatus[]>([]);
+  const [router9, setRouter9] = React.useState<Router9Status | null>(null);
   const [serverPort, setServerPort] = React.useState<number>(18840);
 
   const [leftWidth, setLeftWidth] = React.useState(268);
@@ -130,6 +150,7 @@ export function App() {
   const [streamingByChat, setStreamingByChat] = React.useState<Record<string, string>>({});
   const [toolCallsByChat, setToolCallsByChat] = React.useState<Record<string, ToolCallActivity[]>>({});
   const [planByChat, setPlanByChat] = React.useState<Record<string, PlanStep[]>>({});
+  const [approvalsByChat, setApprovalsByChat] = React.useState<Record<string, FileApprovalPayload[]>>({});
   const [startedAtByChat, setStartedAtByChat] = React.useState<Record<string, number>>({});
   const [statusLabelByChat, setStatusLabelByChat] = React.useState<Record<string, string>>({});
   const [generatingByChat, setGeneratingByChat] = React.useState<Record<string, boolean>>({});
@@ -144,11 +165,18 @@ export function App() {
   );
   const [editingQueueId, setEditingQueueId] = React.useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = React.useState('');
-  const [banner, setBanner] = React.useState<{ kind: string; message: string } | null>(null);
+  const [banner, setBanner] = React.useState<{
+    kind: string;
+    message: string;
+    undoBackupId?: string;
+  } | null>(null);
+  const [workspaceFilesVersion, setWorkspaceFilesVersion] = React.useState(0);
 
-  // Settings modal
+  // Settings modal & delete confirmation modal
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [settingsTab, setSettingsTab] = React.useState<SettingsTab>('providers');
+  const [pendingDeleteChat, setPendingDeleteChat] = React.useState<ChatSummary | null>(null);
+  const [deletingChat, setDeletingChat] = React.useState(false);
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const composerRef = React.useRef<HTMLTextAreaElement>(null);
@@ -271,10 +299,22 @@ export function App() {
     []
   );
 
-  // Tick every 5s so relative Heartbeat stays live
+  // Tick every 15s only when visible & connected so idle background uses 0% CPU
   React.useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 5000);
-    return () => window.clearInterval(timer);
+    const syncTick = () => {
+      if (!document.hidden && detailRef.current?.chat.connected) {
+        setNowMs(Date.now());
+      }
+    };
+    const timer = window.setInterval(syncTick, 15000);
+    const onVisible = () => {
+      if (!document.hidden) setNowMs(Date.now());
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, []);
 
   const loadChatDetail = React.useCallback(async (id: string) => {
@@ -283,6 +323,11 @@ export function App() {
       if (activeChatIdRef.current === id) {
         setDetail(d);
       }
+      apiFetch<{ approvals: FileApprovalPayload[] }>(`/api/chats/${id}/approvals`)
+        .then((res) => {
+          setApprovalsByChat((prev) => ({ ...prev, [id]: res.approvals || [] }));
+        })
+        .catch(() => {});
       if (d.is_generating === false && !dispatchingChatsRef.current.has(id)) {
         setGeneratingByChat((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
         setResumingMsgIdByChat((prev) => {
@@ -308,8 +353,15 @@ export function App() {
         setChats(boot.chats);
         setProviders(boot.providers);
         setSkills(boot.skills || []);
+        setCombos(boot.combos || []);
+        setGatewayKeys(boot.gateway_keys || []);
+        setGatewayStats(boot.gateway_stats || null);
+        setConnectedTools(boot.connected_tools || []);
+        setCatalog(boot.catalog || null);
         setSettings(boot.settings);
         setOpencode(boot.opencode);
+        setCliAgents(boot.cli_agents || []);
+        setRouter9(boot.router9 || null);
         setServerPort(boot.server.port);
         if (boot.chats.length > 0) {
           const first = boot.chats[0];
@@ -542,6 +594,56 @@ export function App() {
             void dispatchMessageToChat(cid, head.content, head.attachments);
           }, 120);
         }
+      } else if (ev.event === 'file_approval_requested' && cid) {
+        const apr = ev.data as unknown as FileApprovalPayload;
+        if (apr?.approval_id) {
+          setApprovalsByChat((prev) => ({
+            ...prev,
+            [cid]: [...(prev[cid] || []).filter((a) => a.approval_id !== apr.approval_id), apr],
+          }));
+        }
+      } else if (ev.event === 'file_approval_resolved' && cid) {
+        const aprId = String(ev.data.approval_id || '');
+        if (aprId) {
+          setApprovalsByChat((prev) => ({
+            ...prev,
+            [cid]: (prev[cid] || []).filter((a) => a.approval_id !== aprId),
+          }));
+        }
+      } else if (ev.event === 'oauth_completed') {
+        const list = ev.data.providers as ProviderConfig[] | undefined;
+        if (Array.isArray(list)) {
+          setProviders(list);
+        }
+        setBanner({
+          kind: 'info',
+          message: `ล็อกอิน ${String(ev.data.provider || 'OAuth')} และพร้อมใช้งานแล้ว`,
+        });
+      } else if (ev.event === 'router9_updated') {
+        const list = ev.data.providers as ProviderConfig[] | undefined;
+        if (Array.isArray(list)) {
+          setProviders(list);
+        }
+        const r9 = ev.data.router9 as Router9Status | undefined;
+        if (r9) {
+          setRouter9(r9);
+        }
+      } else if (ev.event === 'workspace_files_changed') {
+        setWorkspaceFilesVersion((v) => v + 1);
+        const bakId = typeof ev.data.backup_id === 'string' ? ev.data.backup_id : undefined;
+        const fpath = typeof ev.data.path === 'string' ? ev.data.path : undefined;
+        if (bakId && fpath && (!cid || cid === curId)) {
+          setBanner({
+            kind: 'info',
+            message: `บันทึกทับไฟล์ ${fpath} แล้ว (มีสำรองเดิมให้ย้อนกลับได้)`,
+            undoBackupId: bakId,
+          });
+        }
+      } else if (ev.event === 'oauth_failed') {
+        setBanner({
+          kind: 'error',
+          message: `ล็อกอิน ${String(ev.data.provider || 'OAuth')} ไม่สำเร็จ: ${String(ev.data.error || '')}`,
+        });
       } else if (ev.event === 'banner') {
         if (!cid || cid === curId) {
           const raw = String(ev.data.message || '').replace(/\s+/g, ' ').trim();
@@ -573,6 +675,7 @@ export function App() {
   const activeStreaming = activeChatId ? streamingByChat[activeChatId] || '' : '';
   const activeToolCalls = activeChatId ? toolCallsByChat[activeChatId] || [] : [];
   const activePlanSteps = activeChatId ? planByChat[activeChatId] || [] : [];
+  const activeApprovals = activeChatId ? approvalsByChat[activeChatId] || [] : [];
   const activeStartedAt = activeChatId ? startedAtByChat[activeChatId] : undefined;
   const activeStatusLabel = activeChatId ? statusLabelByChat[activeChatId] : undefined;
   const activeGenerating = activeChatId ? Boolean(generatingByChat[activeChatId]) : false;
@@ -640,6 +743,7 @@ export function App() {
   };
 
   const handleDeleteChat = async (id: string) => {
+    setDeletingChat(true);
     try {
       await apiFetch(`/api/chats/${id}`, { method: 'DELETE' });
       try {
@@ -655,6 +759,7 @@ export function App() {
       });
       const remaining = chats.filter((c) => c.id !== id);
       setChats(remaining);
+      setPendingDeleteChat(null);
       if (activeChatId === id) {
         if (remaining.length > 0) {
           setActiveChatId(remaining[0].id);
@@ -665,6 +770,8 @@ export function App() {
       }
     } catch (e) {
       setBanner({ kind: 'error', message: `ลบแชทไม่สำเร็จ: ${String(e)}` });
+    } finally {
+      setDeletingChat(false);
     }
   };
 
@@ -756,6 +863,56 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
   }
   return { dataUrl: rawDataUrl, mimeType: file.type || 'image/png', size: file.size };
 }
+
+  const handleUndoWorkspaceBackup = async (backupId: string) => {
+    try {
+      const res = await apiFetch<{ ok: boolean; restored_path?: string }>('/api/workspace/undo', {
+        method: 'POST',
+        body: JSON.stringify({ backup_id: backupId, chat_id: activeChatId }),
+      });
+      if (res.ok) {
+        setBanner({
+          kind: 'info',
+          message: `ย้อนกลับไฟล์เดิมแล้ว: ${res.restored_path || ''}`,
+        });
+      }
+    } catch (e) {
+      setBanner({ kind: 'error', message: `ย้อนกลับไฟล์ไม่สำเร็จ: ${String(e)}` });
+    }
+  };
+
+  const handleSaveCodeToFile = async (
+    code: string,
+    filename: string,
+    mode: 'workspace' | 'save_as'
+  ) => {
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        path?: string;
+        backup_id?: string;
+        cancelled?: boolean;
+      }>('/api/workspace/write-direct', {
+        method: 'POST',
+        body: JSON.stringify({
+          chat_id: activeChatId,
+          mode,
+          filename,
+          content: code,
+        }),
+      });
+      if (res.cancelled) return;
+      if (res.ok && res.path) {
+        setBanner({
+          kind: 'info',
+          message: `บันทึกไฟล์แล้ว: ${res.path}`,
+          undoBackupId: res.backup_id,
+        });
+      }
+    } catch (e) {
+      setBanner({ kind: 'error', message: `บันทึกไฟล์ไม่สำเร็จ: ${String(e)}` });
+    }
+  };
 
   const handleAttachFiles = async (files: FileList | File[] | null) => {
     if (!files) return;
@@ -1119,8 +1276,8 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
         onSelect={handleSelectChat}
         onCreate={handleCreateChat}
         onRename={handleRenameChat}
-        onDelete={handleDeleteChat}
-        onOpenSettings={openSettings}
+        onRequestDelete={setPendingDeleteChat}
+        onOpenSettings={(tab) => openSettings(tab ?? 'providers')}
         onToggleTheme={handleToggleTheme}
       />
 
@@ -1132,20 +1289,31 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
 
       {/* CENTER + RIGHT SHELL */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* TOP HEADER BAR (exact 1:1 from screenshot) */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--side-solid)] px-4">
+        {/* TOP HEADER BAR */}
+        <header className="relative z-30 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--side-solid)] px-4">
           <div className="min-w-0">
             <h1 className="truncate text-sm font-semibold text-[var(--text)]">
               {activeChat?.title || 'Roblox Chat'}
             </h1>
             <p className="truncate text-[11px] text-[var(--faint)]">
               {activeChat?.connected
-                ? 'เชื่อมต่อแล้ว — AI วิเคราะห์ Runtime ของแชทนี้ได้'
+                ? `เชื่อมต่อแล้ว: ${activeChat.game?.name || 'Roblox'} · ตัวรัน: ${activeChat.executor || 'Roblox'}`
                 : 'รอการเชื่อมต่อ — รันสคริปต์ Connector เพื่อเชื่อม DataModel เข้ากับแชทนี้'}
             </p>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            {activeChat && (
+              <WorkspacePicker
+                chat={activeChat}
+                onUpdated={(updated) => {
+                  setChats((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+                  setDetail((prev) => (prev && prev.chat.id === updated.id ? { ...prev, chat: updated } : prev));
+                }}
+                onNotify={(kind, message) => setBanner({ kind, message })}
+              />
+            )}
+
             <SkillPicker
               skills={skills}
               pinnedSkillIds={pinnedSkillIds}
@@ -1177,6 +1345,8 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
                 model={activeChat.model}
                 providers={providers}
                 opencode={opencode}
+                cliAgents={cliAgents}
+                combos={combos}
                 onSelect={handleSelectModel}
                 onOpenSettings={(t) => openSettings(t)}
               />
@@ -1206,6 +1376,11 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
                   nowMs={nowMs}
                   scanning={scanning}
                   onScan={handleScan}
+                  onCheckRuntime={() =>
+                    handleSend(
+                      'เช็คชื่อเกม, Place ID, ชื่อตัวรัน (Executor) และความสามารถฟังก์ชันที่รองรับทั้งหมดตอนนี้ แล้วสรุปปุ่มให้กดทำต่อได้เลย'
+                    )
+                  }
                   onDisconnect={handleDisconnect}
                   onOpenExternalUrl={handleOpenExternalUrl}
                 />
@@ -1452,6 +1627,9 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
                             content={msg.content}
                             canRunLua={Boolean(detail.chat.connected)}
                             onRunLua={handleRunLua}
+                            hasWorkspace={Boolean(detail.chat.workspace_dir)}
+                            onSaveFile={handleSaveCodeToFile}
+                            onActionClick={(nextPrompt) => handleSend(nextPrompt)}
                           />
                           {resumeInfo.show && (
                             <div
@@ -1511,6 +1689,27 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
                     </div>
                   )}
 
+                  {/* Standalone approval cards (e.g. triggered from CLI / MCP) */}
+                  {!activeGenerating && activeApprovals.length > 0 && (
+                    <div className="space-y-2">
+                      {activeApprovals.map((apr) => (
+                        <FileApprovalCard
+                          key={apr.approval_id}
+                          approval={apr}
+                          onResolved={(aprId) => {
+                            if (!activeChatId) return;
+                            setApprovalsByChat((prev) => ({
+                              ...prev,
+                              [activeChatId]: (prev[activeChatId] || []).filter(
+                                (a) => a.approval_id !== aprId
+                              ),
+                            }));
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
+
                   {/* Live streaming assistant bubble */}
                   {activeGenerating && (
                     <div className="w-full rounded-2xl border border-[var(--line-strong)] bg-[var(--card)] px-4 py-3.5">
@@ -1535,11 +1734,28 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
                             : activeStatusLabel
                         }
                       />
+                      {activeApprovals.map((apr) => (
+                        <FileApprovalCard
+                          key={apr.approval_id}
+                          approval={apr}
+                          onResolved={(aprId) => {
+                            if (!activeChatId) return;
+                            setApprovalsByChat((prev) => ({
+                              ...prev,
+                              [activeChatId]: (prev[activeChatId] || []).filter(
+                                (a) => a.approval_id !== aprId
+                              ),
+                            }));
+                          }}
+                        />
+                      ))}
                       {activeStreaming && (
                         <MarkdownMessage
                           content={activeStreaming}
                           canRunLua={Boolean(detail.chat.connected)}
                           onRunLua={handleRunLua}
+                          hasWorkspace={Boolean(detail.chat.workspace_dir)}
+                          onSaveFile={handleSaveCodeToFile}
                         />
                       )}
                     </div>
@@ -1563,6 +1779,16 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
                   <span title={banner.message} className="min-w-0 flex-1 truncate">
                     {banner.message}
                   </span>
+                  {banner.undoBackupId && (
+                    <button
+                      type="button"
+                      onClick={() => void handleUndoWorkspaceBackup(banner.undoBackupId!)}
+                      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-amber-400/40 bg-amber-500/20 px-2 text-[11px] font-medium text-amber-200 hover:bg-amber-500/30"
+                    >
+                      <RotateCcw className="size-3" />
+                      <span>ย้อนกลับไฟล์เดิม (Undo)</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setBanner(null)}
@@ -1942,8 +2168,13 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
               snapshot={detail?.snapshot}
               width={rightWidth}
               scanning={scanning}
+              workspaceFilesVersion={workspaceFilesVersion}
               onScan={handleScan}
               onAskAiAboutNode={handleAskAiAboutNode}
+              onAskAiAboutFile={(relPath) => {
+                updateInput(`ช่วยอ่านไฟล์ \`${relPath}\` ในโฟลเดอร์งานแล้วช่วยตรวจสอบ/แก้ไขให้หน่อย: `);
+                composerRef.current?.focus();
+              }}
             />
           )}
         </div>
@@ -1955,14 +2186,35 @@ async function fileToOptimizedImageDataUrl(file: File): Promise<{ dataUrl: strin
         initialTab={settingsTab}
         providers={providers}
         skills={skills}
+        combos={combos}
+        gatewayKeys={gatewayKeys}
+        gatewayStats={gatewayStats}
+        connectedTools={connectedTools}
+        catalog={catalog}
         settings={settings}
         opencode={opencode}
+        cliAgents={cliAgents}
+        router9={router9}
         serverPort={serverPort}
         onClose={() => setSettingsOpen(false)}
         onProvidersChanged={setProviders}
         onSkillsChanged={setSkills}
+        onCombosChanged={setCombos}
+        onGatewayKeysChanged={setGatewayKeys}
+        onGatewayStatsChanged={setGatewayStats}
+        onConnectedToolsChanged={setConnectedTools}
         onSettingsSaved={setSettings}
         onOpenCodeChanged={setOpencode}
+        onCliAgentsChanged={setCliAgents}
+        onRouter9Changed={setRouter9}
+      />
+
+      {/* Centered Delete Chat Confirmation Modal (3s countdown) */}
+      <DeleteChatModal
+        chat={pendingDeleteChat}
+        deleting={deletingChat}
+        onCancel={() => setPendingDeleteChat(null)}
+        onConfirm={(id) => void handleDeleteChat(id)}
       />
       </div>
     </div>

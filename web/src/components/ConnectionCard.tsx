@@ -3,6 +3,7 @@ import {
   Check,
   Code2,
   Copy,
+  Cpu,
   Download,
   ExternalLink,
   RefreshCw,
@@ -21,6 +22,7 @@ interface ConnectionCardProps {
   nowMs: number;
   scanning: boolean;
   onScan: () => void;
+  onCheckRuntime?: () => void;
   onDisconnect: () => void;
   onOpenExternalUrl: (url: string) => void;
 }
@@ -30,6 +32,7 @@ export function ConnectionCard({
   nowMs,
   scanning,
   onScan,
+  onCheckRuntime,
   onDisconnect,
   onOpenExternalUrl,
 }: ConnectionCardProps) {
@@ -89,6 +92,11 @@ export function ConnectionCard({
   const profileUrl = chat.player?.user_id
     ? `https://www.roblox.com/users/${chat.player.user_id}/profile`
     : '';
+  const placeIdNum = Number(chat.game?.place_id || 0);
+  const gameUrl =
+    Number.isFinite(placeIdNum) && placeIdNum > 0
+      ? `https://www.roblox.com/games/${Math.trunc(placeIdNum)}`
+      : '';
 
   const heartbeatAgeSec = React.useMemo(() => {
     if (!chat.last_heartbeat_at) return null;
@@ -156,6 +164,17 @@ export function ConnectionCard({
 
             {chat.connected && (
               <>
+                {onCheckRuntime && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={onCheckRuntime}
+                    title="สั่ง AI เช็คชื่อเกมจริง, ตัวรัน (Executor) และฟังก์ชันที่รองรับทันที"
+                  >
+                    <Cpu className="size-3.5 text-sky-400" strokeWidth={1.75} />
+                    <span>เช็คชื่อ &amp; ตัวรัน</span>
+                  </Button>
+                )}
                 <Button size="sm" variant="secondary" onClick={onScan} disabled={scanning}>
                   <RefreshCw className={cn('size-3.5', scanning && 'animate-spin')} strokeWidth={1.75} />
                   <span>สแกนใหม่</span>
@@ -171,7 +190,7 @@ export function ConnectionCard({
 
         {/* Body */}
         {chat.connected ? (
-          <div className="mt-3.5 grid grid-cols-1 gap-3 xl:grid-cols-[240px_1fr]">
+          <div className="mt-3.5 grid grid-cols-1 gap-3 xl:grid-cols-[224px_1fr]">
             {/* Player card */}
             <div className="flex items-center gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 p-3">
               {avatarSrc && !avatarFailed ? (
@@ -192,7 +211,10 @@ export function ConnectionCard({
                   {chat.player?.display_name || chat.player?.username || 'Roblox Session'}
                 </div>
                 <div className="truncate font-mono text-[11px] text-[var(--muted)]">
-                  @{chat.player?.username || 'studio'} · ID {chat.player?.user_id || 0}
+                  @{chat.player?.username || 'studio'}
+                </div>
+                <div className="font-mono text-[10.5px] tabular-nums text-[var(--faint)]">
+                  ID {chat.player?.user_id || 0}
                 </div>
                 {profileUrl && (
                   <button
@@ -207,12 +229,26 @@ export function ConnectionCard({
               </div>
             </div>
 
-            {/* 2x3 Metric Tiles (exact 1:1 layout) */}
+            {/* 3x3 Metric Tiles (เกมกว้าง 2 ช่องกันชื่อเกมยาวถูกตัด) */}
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-              <MetricTile label="เกม" value={chat.game?.name || '—'} />
-              <MetricTile label="Place ID" value={chat.game?.place_id || '—'} mono />
+              <MetricTile label="เกม" value={chat.game?.name || '—'} className="col-span-2" />
+              <MetricTile
+                label="ตัวรัน"
+                value={chat.executor?.trim() || 'รอเชื่อมใหม่'}
+              />
+              <MetricTile
+                label="Place ID"
+                value={chat.game?.place_id || '—'}
+                mono
+                onOpen={gameUrl ? () => onOpenExternalUrl(gameUrl) : undefined}
+              />
               <MetricTile label="Game ID" value={chat.game?.game_id || '—'} mono />
               <MetricTile label="Creator" value={chat.game?.creator || '—'} />
+              <MetricTile
+                label="Snapshot"
+                value={chat.instance_count > 0 ? `${chat.instance_count.toLocaleString()} nodes` : 'รอสแกน'}
+                mono
+              />
               <MetricTile label="Connected" value={formatThaiShortDate(chat.connected_at)} />
               <MetricTile
                 label="Heartbeat"
@@ -354,14 +390,31 @@ function MetricTile({
   label,
   value,
   mono = false,
+  onOpen,
+  className,
 }: {
   label: string;
   value: string;
   mono?: boolean;
+  onOpen?: () => void;
+  className?: string;
 }) {
   return (
-    <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2">
-      <div className="text-[11px] text-[var(--faint)]">{label}</div>
+    <div className={cn('rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2', className)}>
+      <div className="flex items-center justify-between gap-1 text-[11px] text-[var(--faint)]">
+        <span className="truncate">{label}</span>
+        {onOpen && (
+          <button
+            type="button"
+            onClick={onOpen}
+            title="เปิดหน้าเกมบน Roblox"
+            className="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-medium text-emerald-400 hover:text-emerald-300"
+          >
+            <span>เปิด</span>
+            <ExternalLink className="size-2.5" />
+          </button>
+        )}
+      </div>
       <div
         title={value}
         className={cn(

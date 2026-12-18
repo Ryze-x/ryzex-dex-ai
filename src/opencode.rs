@@ -222,6 +222,7 @@ pub async fn run_opencode_turn<F>(
     attachments: &[AttachmentItem],
     pinned_skill_ids: &[String],
     model: &str,
+    profile_dir: Option<&Path>,
     cancel: CancellationToken,
     mut on_delta: F,
 ) -> Result<OpenCodeTurnOutput>
@@ -391,9 +392,22 @@ where
         }
     }
 
-    if !settings.opencode_workspace.trim().is_empty() && Path::new(&settings.opencode_workspace).is_dir() {
+    let effective_dir = chat
+        .workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .or_else(|| {
+            let s = settings.opencode_workspace.trim();
+            if !s.is_empty() && Path::new(s).is_dir() {
+                Some(s)
+            } else {
+                None
+            }
+        });
+    if let Some(ws_dir) = effective_dir {
         args.push("--dir".to_string());
-        args.push(settings.opencode_workspace.trim().to_string());
+        args.push(ws_dir.to_string());
     }
 
     for f in &attached_files {
@@ -410,6 +424,7 @@ where
     args.push(final_prompt);
 
     let mut cmd = build_opencode_command(&bin, &args);
+    crate::cli_agents::apply_cli_profile_env(&mut cmd, "opencode", profile_dir);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn().context("failed to launch `opencode run`")?;

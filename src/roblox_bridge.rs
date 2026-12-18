@@ -59,6 +59,107 @@ pub async fn resolve_roblox_avatar_url(state: &AppState, user_id: i64) -> Option
     Some(image_url)
 }
 
+pub async fn resolve_roblox_game_metadata(state: &AppState, game: Option<RobloxGameInfo>) -> Option<RobloxGameInfo> {
+    let mut info = game?;
+    let Some(place_id) = info.place_id.trim().parse::<u64>().ok().filter(|&p| p > 0) else {
+        return Some(info);
+    };
+
+    if let Some(cached) = state
+        .game_meta_cache
+        .lock()
+        .expect("game meta cache lock")
+        .get(&place_id)
+        .cloned()
+    {
+        if !cached.name.trim().is_empty() {
+            info.name = cached.name;
+        }
+        if info.creator.trim().is_empty() && !cached.creator.trim().is_empty() {
+            info.creator = cached.creator;
+        }
+        if (info.game_id.trim().is_empty() || info.game_id.trim() == "0")
+            && !cached.game_id.trim().is_empty()
+        {
+            info.game_id = cached.game_id;
+        }
+        return Some(info);
+    }
+
+    let mut universe_id: Option<u64> = info.game_id.trim().parse().ok().filter(|&u| u > 0);
+    if universe_id.is_none() {
+        let u_url = format!("https://apis.roblox.com/universes/v1/places/{place_id}/universe");
+        if let Ok(resp) = state.http.get(&u_url).timeout(Duration::from_millis(2500)).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    universe_id = v["universeId"].as_u64().filter(|&u| u > 0);
+                    if let Some(uid) = universe_id {
+                        info.game_id = uid.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    let mut resolved_from_api = false;
+    if let Some(uid) = universe_id {
+        let g_url = format!("https://games.roblox.com/v1/games?universeIds={uid}");
+        if let Ok(resp) = state.http.get(&g_url).timeout(Duration::from_millis(2500)).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(first) = v["data"].as_array().and_then(|a| a.first()) {
+                        if let Some(nm) = first["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            info.name = nm.to_string();
+                            resolved_from_api = true;
+                        }
+                        if info.creator.trim().is_empty() {
+                            if let Some(cr) = first["creator"]["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                info.creator = cr.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !resolved_from_api {
+        let e_url = format!("https://economy.roblox.com/v2/assets/{place_id}/details");
+        if let Ok(resp) = state.http.get(&e_url).timeout(Duration::from_millis(2500)).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(nm) = v["Name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        info.name = nm.to_string();
+                        resolved_from_api = true;
+                    }
+                    if info.creator.trim().is_empty() {
+                        if let Some(cr) = v["Creator"]["Name"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            info.creator = cr.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if resolved_from_api {
+        state
+            .game_meta_cache
+            .lock()
+            .expect("game meta cache lock")
+            .insert(place_id, info.clone());
+    }
+    Some(info)
+}
+
 #[derive(Deserialize)]
 pub struct LoaderQuery {
     pub token: Option<String>,
@@ -382,8 +483,13 @@ local gameInfo = {{
 }}
 pcall(function()
   local product = game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
-  if type(product) == "table" and product.Creator then
-    gameInfo.creator = tostring(product.Creator.Name or "")
+  if type(product) == "table" then
+    if product.Name and tostring(product.Name) ~= "" then
+      gameInfo.name = tostring(product.Name)
+    end
+    if product.Creator and product.Creator.Name then
+      gameInfo.creator = tostring(product.Creator.Name)
+    end
   end
 end)
 
@@ -395,7 +501,21 @@ end)
 local executorName = ""
 pcall(function()
   if type(identifyexecutor) == "function" then
-    executorName = tostring(identifyexecutor())
+    local n, v = identifyexecutor()
+    if n ~= nil then
+      executorName = tostring(n)
+      if v ~= nil and tostring(v) ~= "" and tostring(v) ~= executorName then
+        executorName = executorName .. " " .. tostring(v)
+      end
+    end
+  elseif type(getexecutorname) == "function" then
+    local n = getexecutorname()
+    if n ~= nil then executorName = tostring(n) end
+  elseif type(get_executor_name) == "function" then
+    local n = get_executor_name()
+    if n ~= nil then executorName = tostring(n) end
+  elseif game:GetService("RunService"):IsStudio() then
+    executorName = "Roblox Studio"
   end
 end)
 
@@ -591,7 +711,12 @@ pub async fn post_agent(
 
     match body.action.as_str() {
         "connect" => {
-            let exec_name = body.executor.as_deref().unwrap_or("Roblox");
+            let exec_name = body
+                .executor
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Roblox");
             let mut player = body.player;
             if let Some(ref mut p) = player {
                 if !is_web_image_url(&p.avatar_url) {
@@ -600,9 +725,10 @@ pub async fn post_agent(
                         .unwrap_or_default();
                 }
             }
+            let game_meta = resolve_roblox_game_metadata(&state, body.game).await;
             let updated = state
                 .store
-                .set_chat_connected(&chat.id, player.as_ref(), body.game.as_ref(), exec_name)
+                .set_chat_connected(&chat.id, player.as_ref(), game_meta.as_ref(), exec_name)
                 .ok()
                 .flatten();
 
@@ -653,9 +779,8 @@ pub async fn post_agent(
                         >= 12
                 })
                 .unwrap_or(true);
-            let ts = state.store.touch_heartbeat(&chat.id).ok().flatten();
             if prev_stale {
-                if let Some(ts) = ts {
+                if let Some(ts) = state.store.touch_heartbeat(&chat.id).ok().flatten() {
                     state.emit(
                         "heartbeat",
                         Some(&chat.id),

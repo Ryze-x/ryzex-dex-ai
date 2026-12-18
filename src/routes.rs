@@ -15,7 +15,7 @@ use crate::roblox_bridge::{
     get_loader, get_studio_plugin, post_agent, resolve_roblox_avatar_url,
 };
 use crate::state::{AppState, ShellEvent};
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -52,6 +52,28 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/chats/{id}/resume", post(resume_generation))
         .route("/api/chats/{id}/compact", post(compact_chat))
         .route("/api/chats/{id}/cancel", post(cancel_generation))
+        .route("/api/chats/{id}/workspace", patch(update_chat_workspace_route))
+        .route("/api/chats/{id}/workspace/files", get(list_chat_workspace_files))
+        .route("/api/chats/{id}/workspace/file", get(read_chat_workspace_file))
+        .route("/api/chats/{id}/approvals", get(list_chat_approvals))
+        .route(
+            "/api/chats/{id}/approvals/{approval_id}",
+            post(resolve_chat_approval),
+        )
+        .route("/api/chats/{id}/tools/invoke", post(invoke_chat_tool))
+        .route("/api/workspace/write-direct", post(write_workspace_direct))
+        .route("/api/workspace/undo", post(undo_workspace_backup))
+        .route("/api/accounts", get(list_accounts_route).post(create_account_route))
+        .route(
+            "/api/accounts/{id}",
+            patch(update_account_route).delete(delete_account_route),
+        )
+        .route("/api/accounts/{id}/login", post(login_account_route))
+        .route(
+            "/api/accounts/{id}/reset-cooldown",
+            post(reset_account_cooldown_route),
+        )
+        .route("/api/accounts/{id}/test", post(test_account_route))
         .route("/api/providers", get(list_providers).post(create_provider))
         .route(
             "/api/providers/{id}",
@@ -64,9 +86,45 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/opencode/models", get(opencode_models_route))
         .route("/api/opencode/server/start", post(opencode_server_start_route))
         .route("/api/opencode/server/stop", post(opencode_server_stop_route))
+        .route("/api/cli-agents/status", get(cli_agents_status_route))
+        .route("/api/cli-agents/{id}/login", post(cli_agent_login_route))
+        .route("/api/oauth/openrouter/start", post(oauth_openrouter_start_route))
+        .route("/api/router9/status", get(router9_status_route))
+        .route("/api/router9/start", post(router9_start_route))
+        .route("/api/router9/stop", post(router9_stop_route))
+        .route("/api/router9/sync", post(router9_sync_route))
+        .route("/api/router9/connect", post(router9_connect_route))
+        .route("/api/router9/prune", post(router9_prune_route))
+        .route("/api/catalog", get(catalog_route))
+        .route("/api/skills/parse", post(parse_skill_route))
+        .route("/api/combos", get(list_combos_route).post(create_combo_route))
+        .route(
+            "/api/combos/{id}",
+            patch(update_combo_route).delete(delete_combo_route),
+        )
+        .route("/api/gateway/stats", get(gateway_stats_route))
+        .route("/api/gateway/logs", get(gateway_logs_route))
+        .route(
+            "/api/gateway/keys",
+            get(list_gateway_keys_route).post(create_gateway_key_route),
+        )
+        .route("/api/gateway/keys/reveal", post(reveal_gateway_key_route))
+        .route(
+            "/api/gateway/keys/{id}/toggle",
+            post(toggle_gateway_key_route),
+        )
+        .route(
+            "/api/gateway/keys/{id}",
+            axum::routing::delete(delete_gateway_key_route),
+        )
+        .route("/api/gateway/tools", get(list_gateway_tools_route))
+        .route("/api/gateway/tools/connect", post(connect_gateway_tool_route))
+        .route("/api/gateway/tools/reset", post(reset_gateway_tool_route))
+        .route("/api/gateway/start", post(start_gateway_port_route))
         .route("/api/settings", get(get_settings).patch(update_settings))
         .route("/api/shell/theme", post(set_shell_theme))
         .route("/api/shell/open-url", post(open_external_url))
+        .route("/api/shell/open-path", post(open_local_path))
         .route("/api/shell/pick-folder", post(pick_folder))
         .route("/api/roblox/avatar/{user_id}", get(roblox_avatar))
         .layer(middleware::from_fn_with_state(
@@ -75,6 +133,11 @@ pub fn build_router(state: AppState) -> Router {
         ));
 
     Router::new()
+        // Native 1:1 9Router-compatible Gateway endpoints (/v1/models, /v1/chat/completions, /v1/messages, /v1/responses)
+        .merge(
+            crate::gateway::build_v1_router(state.clone())
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         // Roblox bridge routes (authenticated via per-chat rbt_... token)
         .route("/api/roblox/loader", get(get_loader))
         .route("/api/roblox/studio-plugin", get(get_studio_plugin))
@@ -100,18 +163,43 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 async fn bootstrap(State(state): State<AppState>) -> Response {
     let chats = state.store.list_chats().unwrap_or_default();
     let providers = state.store.list_providers().unwrap_or_default();
+    let accounts: Vec<_> = state
+        .store
+        .list_accounts()
+        .unwrap_or_default()
+        .iter()
+        .map(crate::account_pool::to_public_account)
+        .collect();
     let skills = state.store.list_skills().unwrap_or_default();
+    let combos = state.store.list_combos().unwrap_or_default();
+    let gateway_keys = state.store.list_gateway_api_keys().unwrap_or_default();
+    let gateway_stats = state.store.compute_gateway_stats().ok();
+    let connected_tools = crate::cli_connect::default_home_dir()
+        .map(|h| crate::cli_connect::inspect_all_tools_in_home(&h))
+        .unwrap_or_default();
     let settings = state.store.get_settings().unwrap_or_default();
-    let opencode = probe_opencode_status(&state).await;
+    let (opencode, cli_agents, router9) = tokio::join!(
+        probe_opencode_status(&state),
+        crate::cli_agents::probe_all_cli_agents(),
+        crate::router9::probe_router9_status(&state),
+    );
     let base_url = state.effective_base_url();
     let port = *state.bound_port.lock().expect("port lock");
 
     Json(json!({
         "chats": chats,
         "providers": providers,
+        "accounts": accounts,
         "skills": skills,
+        "combos": combos,
+        "gateway_keys": gateway_keys,
+        "gateway_stats": gateway_stats,
+        "connected_tools": connected_tools,
+        "catalog": crate::catalog::catalog_json(),
         "settings": settings,
         "opencode": opencode,
+        "cli_agents": cli_agents,
+        "router9": router9,
         "server": {
             "port": port,
             "base_url": base_url,
@@ -201,7 +289,35 @@ fn build_chat_detail(state: &AppState, id: &str) -> Result<Option<ChatDetail>, a
 
 async fn get_chat(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match build_chat_detail(&state, &id) {
-        Ok(Some(detail)) => Json(detail).into_response(),
+        Ok(Some(mut detail)) => {
+            if let Some(current_game) = detail.chat.game.clone() {
+                let place_id = current_game.place_id.trim().parse::<u64>().unwrap_or(0);
+                let already_cached = place_id > 0
+                    && state
+                        .game_meta_cache
+                        .lock()
+                        .expect("game meta cache lock")
+                        .contains_key(&place_id);
+                if place_id > 0 && !already_cached {
+                    if let Some(resolved) =
+                        crate::roblox_bridge::resolve_roblox_game_metadata(&state, Some(current_game.clone())).await
+                    {
+                        if resolved.name != current_game.name
+                            || resolved.creator != current_game.creator
+                            || resolved.game_id != current_game.game_id
+                        {
+                            if let Ok(Some(updated_chat)) =
+                                state.store.update_chat_game_info(&id, &resolved)
+                            {
+                                state.emit("chat_updated", Some(&updated_chat.id), json!(updated_chat));
+                                detail.chat = updated_chat;
+                            }
+                        }
+                    }
+                }
+            }
+            Json(detail).into_response()
+        }
         Ok(None) => err_json(StatusCode::NOT_FOUND, "chat not found"),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -905,6 +1021,522 @@ async fn resume_generation(
     Json(json!({ "ok": true, "resumed": true, "message_id": interrupted_msg.id })).into_response()
 }
 
+struct LiveDraft {
+    msg_id: Option<String>,
+    text: String,
+    tool_calls: Vec<Value>,
+    plan_steps: Vec<Value>,
+    last_flush: std::time::Instant,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_provider_turn<F>(
+    bg_state: &AppState,
+    chat_id: &str,
+    settings: &AppSettings,
+    chat: &ChatSummary,
+    snapshot: Option<&Value>,
+    provider_id: &str,
+    model: &str,
+    effective_user_text: &str,
+    attachments: &[AttachmentItem],
+    pinned_skill_ids: &[String],
+    prior_history: &[MessageRecord],
+    rotation_strategy: &str,
+    seed_tool_calls: &[Value],
+    seed_plan_steps: &[Value],
+    draft: std::sync::Arc<std::sync::Mutex<LiveDraft>>,
+    flush_draft: F,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(String, Option<Value>, Option<String>), anyhow::Error>
+where
+    F: Fn(&mut LiveDraft, bool) + Clone + Send + Sync + 'static,
+{
+    let (pool_accounts, pool_cooldown_hint) = crate::account_pool::select_candidate_accounts(
+        &bg_state.store,
+        provider_id,
+        model,
+        rotation_strategy,
+        &bg_state.account_rr_cursor,
+    );
+
+    if provider_id == "opencode" {
+        if pool_accounts.is_empty() && pool_cooldown_hint.is_some() {
+            return Err(anyhow::anyhow!(pool_cooldown_hint.unwrap()));
+        }
+        let candidates: Vec<Option<crate::models::AiAccountRecord>> = if !pool_accounts.is_empty() {
+            pool_accounts.into_iter().map(Some).collect()
+        } else {
+            vec![None]
+        };
+        let mut final_res: Result<(String, Option<Value>, Option<String>), anyhow::Error> =
+            Err(anyhow::anyhow!("no OpenCode account available"));
+        for (attempt_idx, acc_opt) in candidates.iter().enumerate() {
+            if let Some(acc) = acc_opt {
+                if attempt_idx > 0 {
+                    {
+                        let mut d = draft.lock().expect("draft lock");
+                        d.text.clear();
+                        flush_draft(&mut d, true);
+                    }
+                    bg_state.emit("ai_reset_stream", Some(chat_id), json!({ "chat_id": chat_id }));
+                    bg_state.emit(
+                        "ai_status",
+                        Some(chat_id),
+                        json!({
+                            "chat_id": chat_id,
+                            "phase": "failover",
+                            "label": format!("บัญชีเดิมติด limit — สลับไปใช้ '{}' อัตโนมัติ...", acc.label),
+                            "at_ms": Utc::now().timestamp_millis(),
+                        }),
+                    );
+                }
+            }
+            let prof_path = acc_opt
+                .as_ref()
+                .map(|a| a.profile_dir.trim())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let st_delta = bg_state.clone();
+            let cid_delta = chat_id.to_string();
+            let draft_delta = draft.clone();
+            let flusher = flush_draft.clone();
+            let attempt = run_opencode_turn(
+                bg_state,
+                settings,
+                chat,
+                snapshot,
+                effective_user_text,
+                attachments,
+                pinned_skill_ids,
+                model,
+                prof_path.as_deref(),
+                cancel.clone(),
+                move |delta| {
+                    {
+                        let mut d = draft_delta.lock().expect("draft lock");
+                        d.text.push_str(delta);
+                        flusher(&mut d, false);
+                    }
+                    st_delta.emit("ai_delta", Some(&cid_delta), json!({ "chat_id": cid_delta, "delta": delta }));
+                },
+            )
+            .await
+            .map(|o| (o.text, o.usage, o.session_id));
+
+            match attempt {
+                Ok(ok) => {
+                    if let Some(acc) = acc_opt {
+                        let _ = bg_state.store.record_account_success(&acc.id, model);
+                    }
+                    final_res = Ok(ok);
+                    break;
+                }
+                Err(err) => {
+                    let err_s = err.to_string();
+                    if let Some(acc) = acc_opt {
+                        let dec = crate::account_pool::classify_fallback_error(None, &err_s, acc.backoff_level);
+                        if dec.should_fallback {
+                            let _ = bg_state.store.record_account_error(
+                                &acc.id,
+                                model,
+                                dec.cooldown_ms,
+                                dec.new_backoff_level,
+                                dec.model_scoped,
+                                &err_s,
+                            );
+                            final_res = Err(err);
+                            if attempt_idx + 1 < candidates.len() {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    final_res = Err(err);
+                    break;
+                }
+            }
+        }
+        return final_res;
+    }
+
+    if crate::cli_agents::is_cli_agent_provider(provider_id) {
+        if pool_accounts.is_empty() && pool_cooldown_hint.is_some() {
+            return Err(anyhow::anyhow!(pool_cooldown_hint.unwrap()));
+        }
+        let candidates: Vec<Option<crate::models::AiAccountRecord>> = if !pool_accounts.is_empty() {
+            pool_accounts.into_iter().map(Some).collect()
+        } else {
+            vec![None]
+        };
+        let mut final_res: Result<(String, Option<Value>, Option<String>), anyhow::Error> =
+            Err(anyhow::anyhow!("no CLI account available"));
+        for (attempt_idx, acc_opt) in candidates.iter().enumerate() {
+            if let Some(acc) = acc_opt {
+                if attempt_idx > 0 {
+                    {
+                        let mut d = draft.lock().expect("draft lock");
+                        d.text.clear();
+                        flush_draft(&mut d, true);
+                    }
+                    bg_state.emit("ai_reset_stream", Some(chat_id), json!({ "chat_id": chat_id }));
+                    bg_state.emit(
+                        "ai_status",
+                        Some(chat_id),
+                        json!({
+                            "chat_id": chat_id,
+                            "phase": "failover",
+                            "label": format!("บัญชีเดิมติด limit — สลับไปใช้ '{}' อัตโนมัติ...", acc.label),
+                            "at_ms": Utc::now().timestamp_millis(),
+                        }),
+                    );
+                }
+            }
+            let prof_path = acc_opt
+                .as_ref()
+                .map(|a| a.profile_dir.trim())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let st_delta = bg_state.clone();
+            let cid_delta = chat_id.to_string();
+            let draft_delta = draft.clone();
+            let flusher = flush_draft.clone();
+            let attempt = crate::cli_agents::run_cli_agent_turn(
+                bg_state,
+                settings,
+                chat,
+                snapshot,
+                provider_id,
+                model,
+                effective_user_text,
+                attachments,
+                pinned_skill_ids,
+                prof_path.as_deref(),
+                cancel.clone(),
+                move |delta| {
+                    {
+                        let mut d = draft_delta.lock().expect("draft lock");
+                        d.text.push_str(delta);
+                        flusher(&mut d, false);
+                    }
+                    st_delta.emit("ai_delta", Some(&cid_delta), json!({ "chat_id": cid_delta, "delta": delta }));
+                },
+            )
+            .await
+            .map(|o| (o.text, o.usage, None));
+
+            match attempt {
+                Ok(ok) => {
+                    if let Some(acc) = acc_opt {
+                        let _ = bg_state.store.record_account_success(&acc.id, model);
+                    }
+                    final_res = Ok(ok);
+                    break;
+                }
+                Err(err) => {
+                    let err_s = err.to_string();
+                    if let Some(acc) = acc_opt {
+                        let dec = crate::account_pool::classify_fallback_error(None, &err_s, acc.backoff_level);
+                        if dec.should_fallback {
+                            let _ = bg_state.store.record_account_error(
+                                &acc.id,
+                                model,
+                                dec.cooldown_ms,
+                                dec.new_backoff_level,
+                                dec.model_scoped,
+                                &err_s,
+                            );
+                            final_res = Err(err);
+                            if attempt_idx + 1 < candidates.len() {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    final_res = Err(err);
+                    break;
+                }
+            }
+        }
+        return final_res;
+    }
+
+    let Some(prov) = bg_state.store.get_provider(provider_id).ok().flatten() else {
+        return Err(anyhow::anyhow!(
+            "ไม่พบผู้ให้บริการ AI '{}' — กรุณาเพิ่มผู้ให้บริการในหน้าตั้งค่าหรือเลือก OpenCode",
+            provider_id
+        ));
+    };
+
+    if pool_accounts.is_empty() && pool_cooldown_hint.is_some() {
+        return Err(anyhow::anyhow!(pool_cooldown_hint.unwrap()));
+    }
+    if pool_accounts.is_empty()
+        && prov.api_key.trim().is_empty()
+        && !bg_state
+            .store
+            .list_accounts_for_provider(provider_id)
+            .unwrap_or_default()
+            .is_empty()
+    {
+        return Err(anyhow::anyhow!(
+            "บัญชีทั้งหมดของ '{}' ถูกปิดใช้งานอยู่ใน Pool — เปิดใช้งานอย่างน้อย 1 บัญชีในหน้า ตั้งค่า > ล็อกอิน AI",
+            prov.name
+        ));
+    }
+
+    let skills = bg_state.store.list_skills().unwrap_or_default();
+    let sys = build_roblox_system_prompt(
+        chat,
+        if settings.include_snapshot_in_prompt { snapshot } else { None },
+        &settings.custom_system_prompt,
+        &settings.custom_system_prompt_mode,
+        &skills,
+        pinned_skill_ids,
+    );
+
+    let candidates: Vec<(Option<crate::models::AiAccountRecord>, ProviderConfig)> =
+        if !pool_accounts.is_empty() {
+            pool_accounts
+                .into_iter()
+                .map(|acc| {
+                    let mut p = prov.clone();
+                    if let Ok(key) = crate::vault::decrypt_secret(&acc.secret_enc) {
+                        if !key.trim().is_empty() {
+                            p.api_key = key;
+                        }
+                    }
+                    (Some(acc), p)
+                })
+                .collect()
+        } else {
+            let mut p = prov.clone();
+            if let Ok(dec) = crate::vault::decrypt_secret(&p.api_key) {
+                p.api_key = dec;
+            }
+            vec![(None, p)]
+        };
+
+    let mut final_res: Result<(String, Option<Value>, Option<String>), anyhow::Error> =
+        Err(anyhow::anyhow!("no account available"));
+
+    for (attempt_idx, (acc_opt, eff_prov)) in candidates.iter().enumerate() {
+        if let Some(acc) = acc_opt {
+            if attempt_idx > 0 {
+                {
+                    let mut d = draft.lock().expect("draft lock");
+                    d.text.clear();
+                    flush_draft(&mut d, true);
+                }
+                bg_state.emit("ai_reset_stream", Some(chat_id), json!({ "chat_id": chat_id }));
+                bg_state.emit(
+                    "ai_status",
+                    Some(chat_id),
+                    json!({
+                        "chat_id": chat_id,
+                        "phase": "failover",
+                        "label": format!("บัญชีเดิมติด limit — สลับไปใช้ '{}' อัตโนมัติ...", acc.label),
+                        "at_ms": Utc::now().timestamp_millis(),
+                    }),
+                );
+            }
+        }
+        let st_delta = bg_state.clone();
+        let cid_delta = chat_id.to_string();
+        let draft_delta = draft.clone();
+        let flusher_delta = flush_draft.clone();
+        let st_tool = bg_state.clone();
+        let cid_tool = chat_id.to_string();
+        let draft_tool = draft.clone();
+        let flusher_tool = flush_draft.clone();
+        let attempt = run_agent_provider_completion(
+            bg_state,
+            chat_id,
+            eff_prov,
+            model,
+            &sys,
+            prior_history,
+            cancel.clone(),
+            move |delta| {
+                {
+                    let mut d = draft_delta.lock().expect("draft lock");
+                    d.text.push_str(delta);
+                    flusher_delta(&mut d, false);
+                }
+                st_delta.emit("ai_delta", Some(&cid_delta), json!({ "chat_id": cid_delta, "delta": delta }));
+            },
+            move |ev| match ev {
+                AgentToolEvent::Status { phase, label } => {
+                    st_tool.emit(
+                        "ai_status",
+                        Some(&cid_tool),
+                        json!({
+                            "chat_id": cid_tool,
+                            "phase": phase,
+                            "label": label,
+                            "at_ms": Utc::now().timestamp_millis(),
+                        }),
+                    );
+                }
+                AgentToolEvent::PlanUpdated(steps) => {
+                    let steps_val: Vec<Value> = steps
+                        .iter()
+                        .map(|s| json!({ "title": s.title, "status": s.status }))
+                        .collect();
+                    {
+                        let mut d = draft_tool.lock().expect("draft lock");
+                        d.plan_steps = steps_val.clone();
+                        flusher_tool(&mut d, true);
+                    }
+                    st_tool.emit("ai_plan", Some(&cid_tool), json!({ "chat_id": cid_tool, "steps": steps_val }));
+                }
+                AgentToolEvent::ResetStream => {
+                    {
+                        let mut d = draft_tool.lock().expect("draft lock");
+                        d.text.clear();
+                        flusher_tool(&mut d, true);
+                    }
+                    st_tool.emit("ai_reset_stream", Some(&cid_tool), json!({ "chat_id": cid_tool }));
+                }
+                AgentToolEvent::Started { id, name, running_label, arguments } => {
+                    st_tool.emit(
+                        "ai_tool_call",
+                        Some(&cid_tool),
+                        json!({
+                            "chat_id": cid_tool,
+                            "id": id,
+                            "name": name,
+                            "running_label": running_label,
+                            "arguments": arguments,
+                            "status": "running",
+                            "started_at_ms": Utc::now().timestamp_millis(),
+                        }),
+                    );
+                }
+                AgentToolEvent::Finished(rec) => {
+                    let output_preview = format_tool_output_preview(&rec.output, 2400);
+                    let summary_obj = json!({
+                        "id": rec.id,
+                        "name": rec.name,
+                        "running_label": rec.running_label,
+                        "done_label": rec.done_label,
+                        "arguments": rec.arguments,
+                        "ok": rec.ok,
+                        "summary": rec.summary,
+                        "output_preview": output_preview,
+                        "duration_ms": rec.duration_ms,
+                    });
+                    {
+                        let mut d = draft_tool.lock().expect("draft lock");
+                        d.tool_calls.push(summary_obj);
+                        flusher_tool(&mut d, true);
+                    }
+                    st_tool.emit(
+                        "ai_tool_result",
+                        Some(&cid_tool),
+                        json!({
+                            "chat_id": cid_tool,
+                            "id": rec.id,
+                            "name": rec.name,
+                            "running_label": rec.running_label,
+                            "done_label": rec.done_label,
+                            "arguments": rec.arguments,
+                            "status": if rec.ok { "done" } else { "error" },
+                            "ok": rec.ok,
+                            "summary": rec.summary,
+                            "output_preview": output_preview,
+                            "duration_ms": rec.duration_ms,
+                        }),
+                    );
+                }
+            },
+        )
+        .await;
+
+        match attempt {
+            Ok(out) => {
+                if let Some(acc) = acc_opt {
+                    let _ = bg_state.store.record_account_success(&acc.id, model);
+                }
+                let mut tool_summaries: Vec<Value> = seed_tool_calls.to_vec();
+                for r in &out.tool_calls {
+                    tool_summaries.push(json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "running_label": r.running_label,
+                        "done_label": r.done_label,
+                        "arguments": r.arguments,
+                        "ok": r.ok,
+                        "summary": r.summary,
+                        "output_preview": format_tool_output_preview(&r.output, 2400),
+                        "duration_ms": r.duration_ms,
+                    }));
+                }
+                let finalized_plan: Vec<Value> = if !out.plan_steps.is_empty() {
+                    out.plan_steps
+                        .iter()
+                        .map(|s| {
+                            let st = if s.status == "in_progress" { "done" } else { s.status.as_str() };
+                            json!({ "title": s.title, "status": st })
+                        })
+                        .collect()
+                } else {
+                    seed_plan_steps
+                        .iter()
+                        .map(|s| {
+                            let title = s["title"].as_str().unwrap_or("");
+                            let raw_st = s["status"].as_str().unwrap_or("done");
+                            let st = if raw_st == "in_progress" { "done" } else { raw_st };
+                            json!({ "title": title, "status": st })
+                        })
+                        .collect()
+                };
+                let merged_usage = if tool_summaries.is_empty() && finalized_plan.is_empty() {
+                    out.usage
+                } else {
+                    let mut map = match out.usage {
+                        Some(Value::Object(m)) => m,
+                        _ => serde_json::Map::new(),
+                    };
+                    if !tool_summaries.is_empty() {
+                        map.insert("tool_calls".into(), Value::Array(tool_summaries));
+                    }
+                    if !finalized_plan.is_empty() {
+                        map.insert("plan_steps".into(), Value::Array(finalized_plan));
+                    }
+                    Some(Value::Object(map))
+                };
+                final_res = Ok((out.text, merged_usage, None));
+                break;
+            }
+            Err(err) => {
+                let err_s = err.to_string();
+                if let Some(acc) = acc_opt {
+                    let dec = crate::account_pool::classify_fallback_error(None, &err_s, acc.backoff_level);
+                    if dec.should_fallback {
+                        let _ = bg_state.store.record_account_error(
+                            &acc.id,
+                            model,
+                            dec.cooldown_ms,
+                            dec.new_backoff_level,
+                            dec.model_scoped,
+                            &err_s,
+                        );
+                        final_res = Err(err);
+                        if attempt_idx + 1 < candidates.len() {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                final_res = Err(err);
+                break;
+            }
+        }
+    }
+    final_res
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_ai_turn(
     state: AppState,
@@ -961,14 +1593,6 @@ fn spawn_ai_turn(
             }
             user_text.clone()
         };
-
-        struct LiveDraft {
-            msg_id: Option<String>,
-            text: String,
-            tool_calls: Vec<Value>,
-            plan_steps: Vec<Value>,
-            last_flush: std::time::Instant,
-        }
 
         let draft = std::sync::Arc::new(std::sync::Mutex::new(LiveDraft {
             msg_id: resuming_msg_id.clone(),
@@ -1037,254 +1661,95 @@ fn spawn_ai_turn(
             );
         }
 
+        let rotation_strategy = settings.account_rotation_strategy.clone();
+        // Expand Combo models (`provider_id == "combo"` or `combo/<name>`) across multiple providers
+        let (effective_provider_id, effective_model, combo_targets) =
+            if provider_id == "combo" || model.trim().starts_with("combo/") {
+                let targets = crate::combos::resolve_route_targets(&bg_state, &model, None);
+                if let Some(first) = targets.first() {
+                    (first.provider_id.clone(), first.model.clone(), targets)
+                } else {
+                    (provider_id.clone(), model.clone(), Vec::new())
+                }
+            } else {
+                (provider_id.clone(), model.clone(), Vec::new())
+            };
+
         let result: Result<(String, Option<Value>, Option<String>), anyhow::Error> =
-            if provider_id == "opencode" {
-                let st_delta = bg_state.clone();
-                let cid_delta = chat_id.clone();
-                let draft_delta = draft.clone();
-                let flusher = flush_draft.clone();
-                run_opencode_turn(
+            if !combo_targets.is_empty() && combo_targets.len() > 1 {
+                let mut final_res: Result<(String, Option<Value>, Option<String>), anyhow::Error> =
+                    Err(anyhow::anyhow!("ไม่พบสเต็ปใน Combo ที่พร้อมใช้งาน"));
+                for (step_idx, step) in combo_targets.iter().enumerate() {
+                    if step_idx > 0 {
+                        {
+                            let mut d = draft.lock().expect("draft lock");
+                            d.text.clear();
+                            flush_draft(&mut d, true);
+                        }
+                        bg_state.emit("ai_reset_stream", Some(&chat_id), json!({ "chat_id": chat_id }));
+                        bg_state.emit(
+                            "ai_status",
+                            Some(&chat_id),
+                            json!({
+                                "chat_id": chat_id,
+                                "phase": "failover",
+                                "label": format!("Combo สลับไป {}:{} อัตโนมัติ...", step.provider_id, step.model),
+                                "at_ms": Utc::now().timestamp_millis(),
+                            }),
+                        );
+                    }
+                    let attempt = execute_single_provider_turn(
+                        &bg_state,
+                        &chat_id,
+                        &settings,
+                        &chat,
+                        snapshot.as_ref(),
+                        &step.provider_id,
+                        &step.model,
+                        &effective_user_text,
+                        &attachments,
+                        &pinned_skill_ids,
+                        &prior_history,
+                        &rotation_strategy,
+                        &seed_tool_calls,
+                        &seed_plan_steps,
+                        draft.clone(),
+                        flush_draft.clone(),
+                        cancel.clone(),
+                    )
+                    .await;
+                    match attempt {
+                        Ok(ok) => {
+                            final_res = Ok(ok);
+                            break;
+                        }
+                        Err(e) => {
+                            final_res = Err(e);
+                        }
+                    }
+                }
+                final_res
+            } else {
+                execute_single_provider_turn(
                     &bg_state,
+                    &chat_id,
                     &settings,
                     &chat,
                     snapshot.as_ref(),
+                    &effective_provider_id,
+                    &effective_model,
                     &effective_user_text,
                     &attachments,
                     &pinned_skill_ids,
-                    &model,
+                    &prior_history,
+                    &rotation_strategy,
+                    &seed_tool_calls,
+                    &seed_plan_steps,
+                    draft.clone(),
+                    flush_draft.clone(),
                     cancel.clone(),
-                    move |delta| {
-                        {
-                            let mut d = draft_delta.lock().expect("draft lock");
-                            d.text.push_str(delta);
-                            flusher(&mut d, false);
-                        }
-                        st_delta.emit(
-                            "ai_delta",
-                            Some(&cid_delta),
-                            json!({ "chat_id": cid_delta, "delta": delta }),
-                        );
-                    },
                 )
                 .await
-                .map(|o| (o.text, o.usage, o.session_id))
-            } else {
-                match bg_state.store.get_provider(&provider_id).ok().flatten() {
-                    Some(prov) => {
-                        let skills = bg_state.store.list_skills().unwrap_or_default();
-                        let sys = if settings.include_snapshot_in_prompt {
-                            build_roblox_system_prompt(
-                                &chat,
-                                snapshot.as_ref(),
-                                &settings.custom_system_prompt,
-                                &settings.custom_system_prompt_mode,
-                                &skills,
-                                &pinned_skill_ids,
-                            )
-                        } else {
-                            build_roblox_system_prompt(
-                                &chat,
-                                None,
-                                &settings.custom_system_prompt,
-                                &settings.custom_system_prompt_mode,
-                                &skills,
-                                &pinned_skill_ids,
-                            )
-                        };
-                        let st_delta = bg_state.clone();
-                        let cid_delta = chat_id.clone();
-                        let draft_delta = draft.clone();
-                        let flusher_delta = flush_draft.clone();
-                        let st_tool = bg_state.clone();
-                        let cid_tool = chat_id.clone();
-                        let draft_tool = draft.clone();
-                        let flusher_tool = flush_draft.clone();
-                        run_agent_provider_completion(
-                            &bg_state,
-                            &chat_id,
-                            &prov,
-                            &model,
-                            &sys,
-                            &prior_history,
-                            cancel.clone(),
-                            move |delta| {
-                                {
-                                    let mut d = draft_delta.lock().expect("draft lock");
-                                    d.text.push_str(delta);
-                                    flusher_delta(&mut d, false);
-                                }
-                                st_delta.emit(
-                                    "ai_delta",
-                                    Some(&cid_delta),
-                                    json!({ "chat_id": cid_delta, "delta": delta }),
-                                );
-                            },
-                            move |ev| match ev {
-                                AgentToolEvent::Status { phase, label } => {
-                                    st_tool.emit(
-                                        "ai_status",
-                                        Some(&cid_tool),
-                                        json!({
-                                            "chat_id": cid_tool,
-                                            "phase": phase,
-                                            "label": label,
-                                            "at_ms": Utc::now().timestamp_millis(),
-                                        }),
-                                    );
-                                }
-                                AgentToolEvent::PlanUpdated(steps) => {
-                                    let steps_val: Vec<Value> = steps
-                                        .iter()
-                                        .map(|s| json!({ "title": s.title, "status": s.status }))
-                                        .collect();
-                                    {
-                                        let mut d = draft_tool.lock().expect("draft lock");
-                                        d.plan_steps = steps_val.clone();
-                                        flusher_tool(&mut d, true);
-                                    }
-                                    st_tool.emit(
-                                        "ai_plan",
-                                        Some(&cid_tool),
-                                        json!({
-                                            "chat_id": cid_tool,
-                                            "steps": steps_val,
-                                        }),
-                                    );
-                                }
-                                AgentToolEvent::ResetStream => {
-                                    {
-                                        let mut d = draft_tool.lock().expect("draft lock");
-                                        d.text.clear();
-                                        flusher_tool(&mut d, true);
-                                    }
-                                    st_tool.emit(
-                                        "ai_reset_stream",
-                                        Some(&cid_tool),
-                                        json!({ "chat_id": cid_tool }),
-                                    );
-                                }
-                                AgentToolEvent::Started {
-                                    id,
-                                    name,
-                                    running_label,
-                                    arguments,
-                                } => {
-                                    st_tool.emit(
-                                        "ai_tool_call",
-                                        Some(&cid_tool),
-                                        json!({
-                                            "chat_id": cid_tool,
-                                            "id": id,
-                                            "name": name,
-                                            "running_label": running_label,
-                                            "arguments": arguments,
-                                            "status": "running",
-                                            "started_at_ms": Utc::now().timestamp_millis(),
-                                        }),
-                                    );
-                                }
-                                AgentToolEvent::Finished(rec) => {
-                                    let output_preview = format_tool_output_preview(&rec.output, 2400);
-                                    let summary_obj = json!({
-                                        "id": rec.id,
-                                        "name": rec.name,
-                                        "running_label": rec.running_label,
-                                        "done_label": rec.done_label,
-                                        "arguments": rec.arguments,
-                                        "ok": rec.ok,
-                                        "summary": rec.summary,
-                                        "output_preview": output_preview,
-                                        "duration_ms": rec.duration_ms,
-                                    });
-                                    {
-                                        let mut d = draft_tool.lock().expect("draft lock");
-                                        d.tool_calls.push(summary_obj.clone());
-                                        flusher_tool(&mut d, true);
-                                    }
-                                    st_tool.emit(
-                                        "ai_tool_result",
-                                        Some(&cid_tool),
-                                        json!({
-                                            "chat_id": cid_tool,
-                                            "id": rec.id,
-                                            "name": rec.name,
-                                            "running_label": rec.running_label,
-                                            "done_label": rec.done_label,
-                                            "arguments": rec.arguments,
-                                            "status": if rec.ok { "done" } else { "error" },
-                                            "ok": rec.ok,
-                                            "summary": rec.summary,
-                                            "output_preview": output_preview,
-                                            "duration_ms": rec.duration_ms,
-                                        }),
-                                    );
-                                }
-                            },
-                        )
-                        .await
-                        .map(|out| {
-                            let mut tool_summaries: Vec<Value> = seed_tool_calls.clone();
-                            for r in &out.tool_calls {
-                                tool_summaries.push(json!({
-                                    "id": r.id,
-                                    "name": r.name,
-                                    "running_label": r.running_label,
-                                    "done_label": r.done_label,
-                                    "arguments": r.arguments,
-                                    "ok": r.ok,
-                                    "summary": r.summary,
-                                    "output_preview": format_tool_output_preview(&r.output, 2400),
-                                    "duration_ms": r.duration_ms,
-                                }));
-                            }
-                            // Auto-finalize any lingering in_progress step on clean completion
-                            let finalized_plan: Vec<Value> = if !out.plan_steps.is_empty() {
-                                out.plan_steps
-                                    .iter()
-                                    .map(|s| {
-                                        let st = if s.status == "in_progress" {
-                                            "done"
-                                        } else {
-                                            s.status.as_str()
-                                        };
-                                        json!({ "title": s.title, "status": st })
-                                    })
-                                    .collect()
-                            } else {
-                                seed_plan_steps
-                                    .iter()
-                                    .map(|s| {
-                                        let title = s["title"].as_str().unwrap_or("");
-                                        let raw_st = s["status"].as_str().unwrap_or("done");
-                                        let st = if raw_st == "in_progress" { "done" } else { raw_st };
-                                        json!({ "title": title, "status": st })
-                                    })
-                                    .collect()
-                            };
-
-                            let merged_usage = if tool_summaries.is_empty() && finalized_plan.is_empty() {
-                                out.usage
-                            } else {
-                                let mut map = match out.usage {
-                                    Some(Value::Object(m)) => m,
-                                    _ => serde_json::Map::new(),
-                                };
-                                if !tool_summaries.is_empty() {
-                                    map.insert("tool_calls".into(), Value::Array(tool_summaries));
-                                }
-                                if !finalized_plan.is_empty() {
-                                    map.insert("plan_steps".into(), Value::Array(finalized_plan));
-                                }
-                                Some(Value::Object(map))
-                            };
-                            (out.text, merged_usage, None)
-                        })
-                    }
-                    None => Err(anyhow::anyhow!(
-                        "ไม่พบผู้ให้บริการ AI '{}' — กรุณาเพิ่มผู้ให้บริการในหน้าตั้งค่าหรือเลือก OpenCode",
-                        provider_id
-                    )),
-                }
             };
 
         let is_current_run = bg_state.clear_run(&chat_id, run_id);
@@ -1598,7 +2063,25 @@ async fn test_provider_route(State(state): State<AppState>, Path(id): Path<Strin
     let Some(mut prov) = state.store.get_provider(&id).ok().flatten() else {
         return err_json(StatusCode::NOT_FOUND, "provider not found");
     };
-    match test_provider(&state.http, &prov).await {
+    let mut probe_prov = prov.clone();
+    if let Ok(dec) = crate::vault::decrypt_secret(&probe_prov.api_key) {
+        probe_prov.api_key = dec;
+    }
+    if probe_prov.api_key.trim().is_empty() {
+        let pool_accs = state
+            .store
+            .list_accounts_for_provider(&id)
+            .unwrap_or_default();
+        for acc in pool_accs.into_iter().filter(|a| a.enabled) {
+            if let Ok(k) = crate::vault::decrypt_secret(&acc.secret_enc) {
+                if !k.trim().is_empty() {
+                    probe_prov.api_key = k;
+                    break;
+                }
+            }
+        }
+    }
+    match test_provider(&state.http, &probe_prov).await {
         Ok((ok, message, fetched_models)) => {
             if ok && !fetched_models.is_empty() {
                 for m in fetched_models.iter().take(60) {
@@ -1677,6 +2160,458 @@ async fn opencode_server_stop_route(State(state): State<AppState>) -> Response {
     Json(json!({ "ok": true, "status": status })).into_response()
 }
 
+async fn cli_agents_status_route() -> Response {
+    let agents = crate::cli_agents::probe_all_cli_agents().await;
+    Json(json!({ "cli_agents": agents })).into_response()
+}
+
+async fn cli_agent_login_route(Path(id): Path<String>) -> Response {
+    match crate::cli_agents::launch_cli_login_terminal(&id) {
+        Ok(cmd) => Json(json!({
+            "ok": true,
+            "command": cmd,
+            "message": format!("เปิดหน้าต่าง Terminal สำหรับ `{cmd}` แล้ว — ล็อกอินให้เสร็จแล้วกดรีเฟรชสถานะ")
+        }))
+        .into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct OAuthOpenRouterStartBody {
+    label: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn oauth_openrouter_start_route(
+    State(state): State<AppState>,
+    body: Option<Json<OAuthOpenRouterStartBody>>,
+) -> Response {
+    let label = body.as_ref().and_then(|b| b.label.clone());
+    let account_id = body.as_ref().and_then(|b| b.account_id.clone());
+    match crate::oauth::start_openrouter_pkce_login(state, label, account_id).await {
+        Ok(auth_url) => Json(json!({
+            "ok": true,
+            "auth_url": auth_url,
+            "message": "เปิดเบราว์เซอร์สำหรับล็อกอิน OpenRouter แล้ว"
+        }))
+        .into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn list_accounts_route(State(state): State<AppState>) -> Response {
+    match state.store.list_accounts() {
+        Ok(list) => {
+            let public_list: Vec<_> = list
+                .iter()
+                .map(crate::account_pool::to_public_account)
+                .collect();
+            Json(json!({ "accounts": public_list })).into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateAccountBody {
+    provider_id: String,
+    label: String,
+    auth_kind: String, // "cli_profile" | "api_key" | "oauth_key"
+    #[serde(default)]
+    secret: String,
+    #[serde(default)]
+    account_hint: String,
+    priority: Option<i32>,
+}
+
+async fn create_account_route(
+    State(state): State<AppState>,
+    Json(body): Json<CreateAccountBody>,
+) -> Response {
+    let provider_id = body.provider_id.trim();
+    if provider_id.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "provider_id is required");
+    }
+    let existing = state
+        .store
+        .list_accounts_for_provider(provider_id)
+        .unwrap_or_default();
+    let id = format!("acc_{}", uuid::Uuid::new_v4().simple());
+    let label = if body.label.trim().is_empty() {
+        format!("บัญชี #{}", existing.len() + 1)
+    } else {
+        body.label.trim().to_string()
+    };
+    let auth_kind = match body.auth_kind.trim() {
+        "cli_profile" => "cli_profile",
+        "oauth_key" => "oauth_key",
+        _ => "api_key",
+    };
+
+    let (secret_enc, profile_dir, hint) = if auth_kind == "cli_profile" {
+        let dir = crate::account_pool::ensure_cli_profile_dir(&state.data_dir, &id);
+        (
+            String::new(),
+            dir.to_string_lossy().to_string(),
+            if body.account_hint.trim().is_empty() {
+                format!("profile: {id}")
+            } else {
+                body.account_hint.trim().to_string()
+            },
+        )
+    } else {
+        let raw_secret = body.secret.trim();
+        let enc = match crate::vault::encrypt_secret(raw_secret) {
+            Ok(e) => e,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        let masked = if !body.account_hint.trim().is_empty() {
+            body.account_hint.trim().to_string()
+        } else {
+            crate::vault::mask_secret(raw_secret)
+        };
+        (enc, String::new(), masked)
+    };
+
+    let now = Utc::now().to_rfc3339();
+    let rec = crate::models::AiAccountRecord {
+        id: id.clone(),
+        provider_id: provider_id.to_string(),
+        label,
+        auth_kind: auth_kind.to_string(),
+        secret_enc,
+        profile_dir,
+        account_hint: hint,
+        priority: body
+            .priority
+            .unwrap_or((existing.len() as i32 + 1) * 10),
+        enabled: true,
+        status: "active".into(),
+        rate_limited_until: None,
+        backoff_level: 0,
+        model_locks: std::collections::HashMap::new(),
+        success_count: 0,
+        error_count: 0,
+        last_used_at: None,
+        last_error: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+
+    match state.store.upsert_account(&rec) {
+        Ok(saved) => {
+            let public_acc = crate::account_pool::to_public_account(&saved);
+            let all: Vec<_> = state
+                .store
+                .list_accounts()
+                .unwrap_or_default()
+                .iter()
+                .map(crate::account_pool::to_public_account)
+                .collect();
+            Json(json!({ "account": public_acc, "accounts": all })).into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateAccountBody {
+    label: Option<String>,
+    priority: Option<i32>,
+    enabled: Option<bool>,
+    secret: Option<String>,
+    account_hint: Option<String>,
+}
+
+async fn update_account_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateAccountBody>,
+) -> Response {
+    let Some(mut acc) = state.store.get_account(&id).ok().flatten() else {
+        return err_json(StatusCode::NOT_FOUND, "account not found");
+    };
+    if let Some(l) = body.label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        acc.label = l;
+    }
+    if let Some(p) = body.priority {
+        acc.priority = p;
+    }
+    if let Some(en) = body.enabled {
+        acc.enabled = en;
+        acc.status = if en { "active" } else { "disabled" }.into();
+    }
+    if let Some(raw_sec) = body.secret.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        match crate::vault::encrypt_secret(&raw_sec) {
+            Ok(enc) => {
+                acc.secret_enc = enc;
+                acc.account_hint = crate::vault::mask_secret(&raw_sec);
+            }
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    }
+    if let Some(h) = body.account_hint {
+        acc.account_hint = h.trim().to_string();
+    }
+    acc.updated_at = Utc::now().to_rfc3339();
+    match state.store.upsert_account(&acc) {
+        Ok(saved) => {
+            let all: Vec<_> = state
+                .store
+                .list_accounts()
+                .unwrap_or_default()
+                .iter()
+                .map(crate::account_pool::to_public_account)
+                .collect();
+            Json(json!({
+                "account": crate::account_pool::to_public_account(&saved),
+                "accounts": all
+            }))
+            .into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_account_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.store.delete_account(&id) {
+        Ok(Some(deleted)) => {
+            if deleted.auth_kind == "cli_profile" && !deleted.profile_dir.trim().is_empty() {
+                let p = std::path::PathBuf::from(&deleted.profile_dir);
+                let expected_parent = state.data_dir.join("cli_profiles");
+                if p.starts_with(&expected_parent) {
+                    let _ = std::fs::remove_dir_all(&p);
+                }
+            }
+            let all: Vec<_> = state
+                .store
+                .list_accounts()
+                .unwrap_or_default()
+                .iter()
+                .map(crate::account_pool::to_public_account)
+                .collect();
+            Json(json!({ "deleted": true, "accounts": all })).into_response()
+        }
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "account not found"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn login_account_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(acc) = state.store.get_account(&id).ok().flatten() else {
+        return err_json(StatusCode::NOT_FOUND, "account not found");
+    };
+    if acc.provider_id == "openrouter_oauth" || acc.auth_kind == "oauth_key" {
+        return match crate::oauth::start_openrouter_pkce_login(
+            state,
+            Some(acc.label),
+            Some(acc.id),
+        )
+        .await
+        {
+            Ok(url) => Json(json!({
+                "ok": true,
+                "auth_url": url,
+                "message": "เปิดเบราว์เซอร์สำหรับล็อกอินบัญชีนี้แล้ว"
+            }))
+            .into_response(),
+            Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+    }
+    if acc.auth_kind == "cli_profile" {
+        let dir = std::path::PathBuf::from(&acc.profile_dir);
+        return match crate::cli_agents::launch_cli_login_terminal_with_profile(
+            &acc.provider_id,
+            Some(&dir),
+        ) {
+            Ok(cmd) => Json(json!({
+                "ok": true,
+                "command": cmd,
+                "profile_dir": acc.profile_dir,
+                "message": format!("เปิด Terminal ล็อกอินโปรไฟล์แยก '{}' แล้ว — ล็อกอินเสร็จแล้วกดรีเฟรช", acc.label)
+            }))
+            .into_response(),
+            Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+    }
+    err_json(StatusCode::BAD_REQUEST, "this account uses a manual API key")
+}
+
+async fn reset_account_cooldown_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.store.reset_account_cooldown(&id) {
+        Ok(Some(saved)) => {
+            let all: Vec<_> = state
+                .store
+                .list_accounts()
+                .unwrap_or_default()
+                .iter()
+                .map(crate::account_pool::to_public_account)
+                .collect();
+            Json(json!({
+                "account": crate::account_pool::to_public_account(&saved),
+                "accounts": all
+            }))
+            .into_response()
+        }
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "account not found"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn test_account_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(acc) = state.store.get_account(&id).ok().flatten() else {
+        return err_json(StatusCode::NOT_FOUND, "account not found");
+    };
+    if acc.auth_kind == "cli_profile" {
+        let logged =
+            crate::account_pool::check_profile_logged_in(&acc.provider_id, &acc.profile_dir);
+        return Json(json!({
+            "ok": logged,
+            "message": if logged {
+                format!("โปรไฟล์ '{}' พบไฟล์ยืนยันตัวตนพร้อมใช้งาน", acc.label)
+            } else {
+                format!("โปรไฟล์ '{}' ยังไม่พบไฟล์ล็อกอิน — กดปุ่ม Login ก่อน", acc.label)
+            }
+        }))
+        .into_response();
+    }
+    let Some(mut prov) = state.store.get_provider(&acc.provider_id).ok().flatten() else {
+        return err_json(StatusCode::NOT_FOUND, "linked provider not found");
+    };
+    match crate::vault::decrypt_secret(&acc.secret_enc) {
+        Ok(k) => prov.api_key = k,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    match test_provider(&state.http, &prov).await {
+        Ok((ok, msg, models)) => {
+            if ok {
+                let _ = state.store.record_account_success(&acc.id, "");
+            }
+            Json(json!({ "ok": ok, "message": msg, "models_count": models.len() })).into_response()
+        }
+        Err(e) => Json(json!({ "ok": false, "message": e.to_string() })).into_response(),
+    }
+}
+
+async fn router9_status_route(State(state): State<AppState>) -> Response {
+    let status = crate::router9::probe_router9_status(&state).await;
+    Json(json!({ "router9": status })).into_response()
+}
+
+async fn router9_start_route(State(state): State<AppState>) -> Response {
+    match crate::router9::start_router9_server(&state).await {
+        Ok(status) => Json(json!({ "ok": true, "router9": status })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn router9_stop_route(State(state): State<AppState>) -> Response {
+    match crate::router9::stop_router9_server(&state).await {
+        Ok(status) => Json(json!({ "ok": true, "router9": status })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Router9SyncBody {
+    filter_mode: Option<String>, // "ryzex_matched" | "all"
+}
+
+async fn router9_sync_route(
+    State(state): State<AppState>,
+    body: Option<Json<Router9SyncBody>>,
+) -> Response {
+    let mode = body
+        .and_then(|b| b.filter_mode.clone())
+        .unwrap_or_else(|| "all".into());
+    match crate::router9::sync_router9_provider(&state, &mode).await {
+        Ok((provider, count)) => {
+            let providers = state.store.list_providers().unwrap_or_default();
+            let router9 = crate::router9::probe_router9_status(&state).await;
+            state.emit(
+                "router9_updated",
+                None,
+                json!({
+                    "router9": router9,
+                    "providers": providers,
+                    "synced_count": count,
+                }),
+            );
+            Json(json!({
+                "ok": true,
+                "synced_count": count,
+                "provider": provider,
+                "providers": providers,
+                "router9": router9,
+            }))
+            .into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn router9_connect_route(
+    State(state): State<AppState>,
+    body: Option<Json<Router9SyncBody>>,
+) -> Response {
+    let mode = body
+        .and_then(|b| b.filter_mode.clone())
+        .unwrap_or_else(|| "all".into());
+    match crate::router9::connect_router9_auto(&state, &mode).await {
+        Ok((router9, provider, count)) => {
+            let providers = state.store.list_providers().unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "synced_count": count,
+                "provider": provider,
+                "providers": providers,
+                "router9": router9,
+            }))
+            .into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Router9PruneBody {
+    also_prune_9router_db: Option<bool>,
+}
+
+async fn router9_prune_route(
+    State(state): State<AppState>,
+    body: Option<Json<Router9PruneBody>>,
+) -> Response {
+    let prune_db = body.and_then(|b| b.also_prune_9router_db).unwrap_or(true);
+    match crate::router9::prune_router9_dead_models(&state, prune_db).await {
+        Ok((result, router9, provider)) => {
+            let providers = state.store.list_providers().unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "result": result,
+                "provider": provider,
+                "providers": providers,
+                "router9": router9,
+            }))
+            .into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
 async fn get_settings(State(state): State<AppState>) -> Response {
     match state.store.get_settings() {
         Ok(s) => Json(json!({ "settings": s })).into_response(),
@@ -1744,6 +2679,292 @@ async fn pick_folder() -> Json<Value> {
     Json(json!({ "path": picked }))
 }
 
+#[derive(Deserialize)]
+struct OpenPathBody {
+    path: String,
+}
+
+async fn open_local_path(Json(body): Json<OpenPathBody>) -> Response {
+    let p = std::path::PathBuf::from(body.path.trim());
+    if !p.exists() {
+        return err_json(StatusCode::NOT_FOUND, "path does not exist");
+    }
+    let target = if p.is_file() {
+        p.parent().map(|d| d.to_path_buf()).unwrap_or(p)
+    } else {
+        p
+    };
+    match open::that(&target) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateWorkspaceBody {
+    workspace_dir: Option<String>,
+    workspace_write_policy: Option<String>,
+}
+
+async fn update_chat_workspace_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateWorkspaceBody>,
+) -> Response {
+    if let Some(ref dir) = body.workspace_dir {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() && !std::path::Path::new(trimmed).is_dir() {
+            return err_json(StatusCode::BAD_REQUEST, "selected workspace directory does not exist");
+        }
+    }
+    match state.store.update_chat_workspace(
+        &id,
+        body.workspace_dir.as_deref(),
+        body.workspace_write_policy.as_deref(),
+    ) {
+        Ok(Some(chat)) => {
+            state.emit("chat_updated", Some(&chat.id), json!(chat));
+            Json(json!({ "chat": chat })).into_response()
+        }
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "chat not found"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn list_chat_workspace_files(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some((chat, _)) = state.store.get_chat(&id).ok().flatten() else {
+        return err_json(StatusCode::NOT_FOUND, "chat not found");
+    };
+    let Some(dir_str) = chat
+        .workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Json(json!({ "ok": true, "linked": false, "entries": [] })).into_response();
+    };
+    match crate::workspace_fs::list_workspace_tree(std::path::Path::new(dir_str), None, 4, 300) {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("linked".into(), json!(true));
+            }
+            Json(val).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReadWorkspaceFileQuery {
+    path: String,
+}
+
+async fn read_chat_workspace_file(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ReadWorkspaceFileQuery>,
+) -> Response {
+    let Some((chat, _)) = state.store.get_chat(&id).ok().flatten() else {
+        return err_json(StatusCode::NOT_FOUND, "chat not found");
+    };
+    let Some(dir_str) = chat
+        .workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return err_json(StatusCode::BAD_REQUEST, "no workspace linked");
+    };
+    match crate::workspace_fs::read_workspace_text(
+        std::path::Path::new(dir_str),
+        &q.path,
+        None,
+        None,
+    ) {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct UndoBackupBody {
+    backup_id: String,
+    chat_id: Option<String>,
+}
+
+async fn undo_workspace_backup(
+    State(state): State<AppState>,
+    Json(body): Json<UndoBackupBody>,
+) -> Response {
+    match crate::workspace_fs::undo_file_backup(&state.data_dir, &body.backup_id) {
+        Ok(val) => {
+            if let Some(ref cid) = body.chat_id {
+                state.emit(
+                    "workspace_files_changed",
+                    Some(cid),
+                    json!({ "restored": val["restored_path"] }),
+                );
+            }
+            Json(val).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn list_chat_approvals(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    let approvals = state.list_pending_approvals(&id);
+    Json(json!({ "approvals": approvals }))
+}
+
+async fn resolve_chat_approval(
+    State(state): State<AppState>,
+    Path((id, approval_id)): Path<(String, String)>,
+    Json(decision): Json<crate::models::FileApprovalDecision>,
+) -> Response {
+    match state.resolve_approval(&id, &approval_id, decision) {
+        Ok(payload) => Json(json!({ "ok": true, "approval": payload })).into_response(),
+        Err(e) => err_json(StatusCode::NOT_FOUND, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct InvokeToolBody {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+async fn invoke_chat_tool(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<InvokeToolBody>,
+) -> Response {
+    let req = crate::tools::ToolCallRequest {
+        id: format!("mcp_{}", uuid::Uuid::new_v4().simple()),
+        name: body.name,
+        arguments: body.arguments,
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let rec = crate::tools::execute_tool(&state, &id, &req, cancel).await;
+    Json(json!({
+        "ok": rec.ok,
+        "summary": rec.summary,
+        "output": rec.output,
+        "duration_ms": rec.duration_ms,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct WriteDirectBody {
+    chat_id: Option<String>,
+    mode: String, // "workspace" | "save_as"
+    filename: String,
+    content: String,
+}
+
+async fn write_workspace_direct(
+    State(state): State<AppState>,
+    Json(body): Json<WriteDirectBody>,
+) -> Response {
+    if body.content.len() > crate::workspace_fs::MAX_WRITE_BYTES {
+        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "file exceeds 2MB limit");
+    }
+    let clean_name = body.filename.trim();
+    let default_name = if clean_name.is_empty() {
+        "script.luau"
+    } else {
+        clean_name
+    };
+
+    if body.mode == "save_as" {
+        let initial_dir = body
+            .chat_id
+            .as_deref()
+            .and_then(|cid| state.store.get_chat(cid).ok().flatten())
+            .and_then(|(c, _)| c.workspace_dir);
+        let fname = default_name.to_string();
+        let picked = tokio::task::spawn_blocking(move || {
+            let mut dlg = rfd::FileDialog::new().set_file_name(&fname);
+            if let Some(ref d) = initial_dir {
+                if std::path::Path::new(d).is_dir() {
+                    dlg = dlg.set_directory(d);
+                }
+            }
+            dlg.save_file()
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some(target) = picked else {
+            return Json(json!({ "ok": false, "cancelled": true })).into_response();
+        };
+        let backup_id = crate::workspace_fs::snapshot_file_backup(&state.data_dir, &target);
+        return match crate::workspace_fs::atomic_write_file(&target, body.content.as_bytes(), true)
+        {
+            Ok(()) => Json(json!({
+                "ok": true,
+                "path": target.to_string_lossy(),
+                "backup_id": backup_id,
+                "bytes": body.content.len(),
+            }))
+            .into_response(),
+            Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+    }
+
+    // Write directly inside the chat's linked workspace folder
+    let ws_dir = body
+        .chat_id
+        .as_deref()
+        .and_then(|cid| state.store.get_chat(cid).ok().flatten())
+        .and_then(|(c, _)| c.workspace_dir)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(dir_str) = ws_dir else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "ยังไม่ได้เชื่อมโฟลเดอร์กับแชทนี้ — กดเลือกโฟลเดอร์หรือใช้โหมด Save As",
+        );
+    };
+
+    match crate::workspace_fs::resolve_inside_workspace(std::path::Path::new(&dir_str), default_name)
+    {
+        Ok(target) => {
+            let backup_id = crate::workspace_fs::snapshot_file_backup(&state.data_dir, &target);
+            match crate::workspace_fs::atomic_write_file(&target, body.content.as_bytes(), true) {
+                Ok(()) => {
+                    let full = target.to_string_lossy().to_string();
+                    if let Some(ref cid) = body.chat_id {
+                        state.emit(
+                            "workspace_files_changed",
+                            Some(cid),
+                            json!({ "path": default_name, "full_path": full, "backup_id": backup_id }),
+                        );
+                    }
+                    Json(json!({
+                        "ok": true,
+                        "path": full,
+                        "backup_id": backup_id,
+                        "bytes": body.content.len(),
+                    }))
+                    .into_response()
+                }
+                Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
 async fn roblox_avatar(State(state): State<AppState>, Path(user_id): Path<i64>) -> Response {
     let Some(url) = resolve_roblox_avatar_url(&state, user_id).await else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1772,4 +2993,295 @@ fn format_tool_output_preview(val: &Value, max_chars: usize) -> String {
 
 fn err_json(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+async fn catalog_route() -> Json<Value> {
+    Json(crate::catalog::catalog_json())
+}
+
+#[derive(Deserialize)]
+struct ParseSkillBody {
+    raw: String,
+    #[serde(default)]
+    filename: String,
+}
+
+async fn parse_skill_route(Json(body): Json<ParseSkillBody>) -> Json<Value> {
+    let (name, description, content) =
+        crate::catalog::parse_skill_markdown(&body.raw, &body.filename);
+    Json(json!({
+        "name": name,
+        "description": description,
+        "content": content,
+    }))
+}
+
+async fn list_combos_route(State(state): State<AppState>) -> Response {
+    match state.store.list_combos() {
+        Ok(combos) => Json(json!({ "combos": combos })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ComboBody {
+    name: String,
+    #[serde(default = "default_combo_strategy_route")]
+    strategy: String,
+    #[serde(default)]
+    entries: Vec<crate::models::ComboEntry>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+fn default_combo_strategy_route() -> String {
+    "fallback".into()
+}
+
+async fn create_combo_route(
+    State(state): State<AppState>,
+    Json(body): Json<ComboBody>,
+) -> Response {
+    let name = body.name.trim();
+    if name.is_empty() || body.entries.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "combo name and at least 1 model entry are required");
+    }
+    let now = Utc::now().to_rfc3339();
+    let rec = crate::models::ComboRecord {
+        id: format!("combo_{}", uuid::Uuid::new_v4().simple()),
+        name: name.to_string(),
+        strategy: if body.strategy == "round_robin" { "round_robin" } else { "fallback" }.into(),
+        entries: body.entries,
+        enabled: body.enabled,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    match state.store.upsert_combo(&rec) {
+        Ok(saved) => {
+            let all = state.store.list_combos().unwrap_or_default();
+            Json(json!({ "combo": saved, "combos": all })).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn update_combo_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ComboBody>,
+) -> Response {
+    let existing = state.store.find_combo(&id).ok().flatten();
+    let now = Utc::now().to_rfc3339();
+    let rec = crate::models::ComboRecord {
+        id: existing.as_ref().map(|c| c.id.clone()).unwrap_or(id),
+        name: body.name.trim().to_string(),
+        strategy: if body.strategy == "round_robin" { "round_robin" } else { "fallback" }.into(),
+        entries: body.entries,
+        enabled: body.enabled,
+        created_at: existing.map(|c| c.created_at).unwrap_or_else(|| now.clone()),
+        updated_at: now,
+    };
+    match state.store.upsert_combo(&rec) {
+        Ok(saved) => {
+            let all = state.store.list_combos().unwrap_or_default();
+            Json(json!({ "combo": saved, "combos": all })).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn delete_combo_route(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.store.delete_combo(&id) {
+        Ok(true) => {
+            let all = state.store.list_combos().unwrap_or_default();
+            Json(json!({ "deleted": true, "combos": all })).into_response()
+        }
+        Ok(false) => err_json(StatusCode::NOT_FOUND, "combo not found"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn gateway_stats_route(State(state): State<AppState>) -> Response {
+    match state.store.compute_gateway_stats() {
+        Ok(stats) => Json(json!({ "stats": stats })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn gateway_logs_route(State(state): State<AppState>) -> Response {
+    match state.store.list_request_logs(100) {
+        Ok(logs) => Json(json!({ "logs": logs })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn list_gateway_keys_route(State(state): State<AppState>) -> Response {
+    match state.store.list_gateway_api_keys() {
+        Ok(keys) => Json(json!({ "keys": keys })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct CreateGatewayKeyBody {
+    name: Option<String>,
+    rtk_enabled: Option<bool>,
+}
+
+async fn create_gateway_key_route(
+    State(state): State<AppState>,
+    body: Option<Json<CreateGatewayKeyBody>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match state
+        .store
+        .create_gateway_api_key(req.name.as_deref().unwrap_or("Local CLI Key"), req.rtk_enabled.unwrap_or(true))
+    {
+        Ok((key_pub, raw_key)) => {
+            let keys = state.store.list_gateway_api_keys().unwrap_or_default();
+            Json(json!({ "key": key_pub, "raw_key": raw_key, "keys": keys })).into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RevealKeyBody {
+    id: Option<String>,
+}
+
+async fn reveal_gateway_key_route(
+    State(state): State<AppState>,
+    body: Option<Json<RevealKeyBody>>,
+) -> Response {
+    let id = body.and_then(|b| b.id.clone());
+    match state.store.reveal_first_or_key_secret(id.as_deref()) {
+        Ok(Some((key, raw_key))) => Json(json!({ "key": key, "raw_key": raw_key })).into_response(),
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "gateway API key not found"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ToggleKeyBody {
+    enabled: Option<bool>,
+    rtk_enabled: Option<bool>,
+}
+
+async fn toggle_gateway_key_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ToggleKeyBody>,
+) -> Response {
+    match state
+        .store
+        .toggle_gateway_api_key(&id, body.enabled, body.rtk_enabled)
+    {
+        Ok(true) => {
+            let keys = state.store.list_gateway_api_keys().unwrap_or_default();
+            Json(json!({ "ok": true, "keys": keys })).into_response()
+        }
+        Ok(false) => err_json(StatusCode::NOT_FOUND, "gateway key not found"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_gateway_key_route(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.store.delete_gateway_api_key(&id) {
+        Ok(true) => {
+            let keys = state.store.list_gateway_api_keys().unwrap_or_default();
+            Json(json!({ "deleted": true, "keys": keys })).into_response()
+        }
+        Ok(false) => err_json(StatusCode::NOT_FOUND, "gateway key not found"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn list_gateway_tools_route() -> Response {
+    match crate::cli_connect::default_home_dir() {
+        Ok(h) => Json(json!({ "tools": crate::cli_connect::inspect_all_tools_in_home(&h) })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConnectToolBody {
+    tool: String,
+    model: Option<String>,
+    port: Option<u16>,
+}
+
+async fn connect_gateway_tool_route(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectToolBody>,
+) -> Response {
+    let Ok(home) = crate::cli_connect::default_home_dir() else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "home directory not found");
+    };
+    let port = body
+        .port
+        .unwrap_or_else(|| *state.bound_port.lock().expect("port lock"));
+    let base_url = format!("http://127.0.0.1:{port}");
+    let raw_key = match state.store.reveal_first_or_key_secret(None) {
+        Ok(Some((_, k))) => k,
+        _ => match state.store.create_gateway_api_key("default-local", true) {
+            Ok((_, k)) => k,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+    };
+    match crate::cli_connect::connect_tool_in_home(
+        &home,
+        body.tool.trim(),
+        &base_url,
+        &raw_key,
+        body.model.as_deref(),
+    ) {
+        Ok(view) => {
+            let tools = crate::cli_connect::inspect_all_tools_in_home(&home);
+            Json(json!({ "ok": true, "tool": view, "tools": tools })).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ResetToolBody {
+    tool: String,
+}
+
+async fn reset_gateway_tool_route(Json(body): Json<ResetToolBody>) -> Response {
+    let Ok(home) = crate::cli_connect::default_home_dir() else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "home directory not found");
+    };
+    match crate::cli_connect::reset_tool_in_home(&home, body.tool.trim()) {
+        Ok(restored) => {
+            let tools = crate::cli_connect::inspect_all_tools_in_home(&home);
+            Json(json!({ "ok": true, "restored": restored, "tools": tools })).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct StartGatewayBody {
+    port: Option<u16>,
+}
+
+async fn start_gateway_port_route(
+    State(state): State<AppState>,
+    body: Option<Json<StartGatewayBody>>,
+) -> Response {
+    let settings = state.store.get_settings().unwrap_or_default();
+    let port = body
+        .and_then(|b| b.port)
+        .unwrap_or(settings.gateway_port);
+    match crate::gateway::start_dedicated_gateway_server(&state, port).await {
+        Ok(bound) => Json(json!({
+            "ok": true,
+            "port": bound,
+            "base_url": format!("http://127.0.0.1:{bound}/v1"),
+        }))
+        .into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }

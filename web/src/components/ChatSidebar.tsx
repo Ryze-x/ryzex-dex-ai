@@ -13,6 +13,7 @@ import {
 import { cn } from '../framework/primitives';
 import { formatThaiShortDate } from '../lib/api';
 import type { ChatSummary } from '../types/app';
+import type { SettingsTab } from './SettingsModal';
 
 interface ChatSidebarProps {
   chats: ChatSummary[];
@@ -22,8 +23,8 @@ interface ChatSidebarProps {
   onSelect: (id: string) => void;
   onCreate: () => void;
   onRename: (id: string, title: string) => void;
-  onDelete: (id: string) => void;
-  onOpenSettings: (tab?: 'providers' | 'opencode' | 'roblox') => void;
+  onRequestDelete: (chat: ChatSummary) => void;
+  onOpenSettings: (tab?: SettingsTab) => void;
   onToggleTheme: () => void;
 }
 
@@ -35,7 +36,7 @@ export function ChatSidebar({
   onSelect,
   onCreate,
   onRename,
-  onDelete,
+  onRequestDelete,
   onOpenSettings,
   onToggleTheme,
 }: ChatSidebarProps) {
@@ -195,7 +196,7 @@ export function ChatSidebar({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onDelete(chat.id);
+                        onRequestDelete(chat);
                       }}
                       className="inline-flex items-center gap-1 text-rose-400/90 transition-colors hover:text-rose-300"
                     >

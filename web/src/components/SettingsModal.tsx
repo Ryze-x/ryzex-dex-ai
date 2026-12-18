@@ -1,12 +1,16 @@
 import * as React from 'react';
 import {
+  Activity,
   Check,
+  Copy,
   Cpu,
+  ExternalLink,
   FileText,
   FolderOpen,
   KeyRound,
   Link2,
   Loader2,
+  LogIn,
   Moon,
   Play,
   PlugZap,
@@ -24,191 +28,54 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { Button, SegmentedControl, cn } from '../framework/primitives';
+import { Button, SegmentedControl, cn, copyText } from '../framework/primitives';
 import { apiFetch } from '../lib/api';
-import type { AppSettings, OpenCodeStatus, ProviderConfig, SkillRecord } from '../types/app';
+import { GatewayPanel } from './GatewayPanel';
+import type {
+  AppSettings,
+  CatalogData,
+  CliAgentStatus,
+  ComboRecord,
+  ConnectedToolView,
+  GatewayApiKeyPublic,
+  GatewayStatsSummary,
+  OpenCodeStatus,
+  ProviderConfig,
+  Router9Status,
+  SkillRecord,
+} from '../types/app';
 
-export type SettingsTab = 'providers' | 'prompt' | 'skills' | 'opencode' | 'roblox';
+export type SettingsTab = 'login' | 'gateway' | 'providers' | 'prompt' | 'skills' | 'opencode' | 'roblox';
 
-interface SkillTemplate {
-  id: string;
-  name: string;
-  description: string;
-  always_active: boolean;
-  content: string;
-}
-
-const SKILL_TEMPLATES: SkillTemplate[] = [
-  {
-    id: 'luau-clean',
-    name: 'Roblox Luau Clean Architecture',
-    description: 'Use when writing or refactoring Roblox Luau scripts for clean structure, modern task APIs, and safe error handling.',
-    always_active: false,
-    content: `# Roblox Luau Clean Architecture
-- Use \`task.wait\`, \`task.spawn\`, \`task.delay\`, and \`task.defer\` instead of legacy \`wait\` / \`spawn\`.
-- Cache services at top of file via \`game:GetService(...)\`.
-- Guard optional instances with \`FindFirstChild\` / \`WaitForChild\` with timeout and wrap fallible calls in \`pcall\`.
-- Provide a clean cleanup/disconnect function for all \`RBXScriptConnection\` listeners and created UI/instances.
-- Keep configuration knobs in a single top \`local Config = { ... }\` table.`,
-  },
-  {
-    id: 'hud-ui',
-    name: 'Roblox ScreenGui & Modern HUD',
-    description: 'Use when building or styling in-game Roblox ScreenGui panels, HUDs, status monitors, or draggable windows.',
-    always_active: false,
-    content: `# Roblox ScreenGui & Modern HUD
-- Mount UI safely in \`Players.LocalPlayer:WaitForChild("PlayerGui")\` with \`ResetOnSpawn = false\` and clean up any previous instance with the same Name.
-- Use \`UICorner\`, \`UIStroke\`, \`UIPadding\`, and \`UIListLayout\` for crisp dark-theme layout with clear typography (\`Enum.Font.GothamMedium\` / \`Code\`).
-- Keep updates throttled (\`0.1s–0.25s\`) or event-driven instead of heavy per-frame work.
-- Include a toggle hotkey or minimize button and a clean Close button that disconnects all loops.`,
-  },
-  {
-    id: 'map-analyzer',
-    name: 'DataModel & Map Deep Analyzer',
-    description: 'Use when analyzing Roblox map layout, zones, plots, remotes, interactive prompts, or player state.',
-    always_active: false,
-    content: `# DataModel & Map Deep Analyzer
-1. Call \`get_session_info\` first to check \`bridge_live\`.
-2. Prefer built-in zero-error live tools: \`inspect_live_path\`, \`inspect_live_player\`, and \`list_live_remotes\` before writing custom \`run_luau_probe\`.
-3. Cross-check coordinates (\`Position\`), \`ProximityPrompt\` texts, \`Attributes\`, and \`RemoteEvent\` paths.
-4. Present findings grouped by Zone / Interactive Points / Remotes / Player State with exact instance paths.`,
-  },
-];
-
-function parseSkillMarkdown(raw: string, fallbackName: string): {
-  name: string;
-  description: string;
-  content: string;
-} {
-  const normalized = raw.replace(/\r\n/g, '\n');
-  const fmMatch = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(normalized);
-  if (!fmMatch) {
-    return {
-      name: fallbackName.replace(/\.(md|txt|prompt)$/i, ''),
-      description: '',
-      content: normalized.trim(),
-    };
-  }
-  const fm = fmMatch[1];
-  const body = fmMatch[2].trim();
-  let name = fallbackName.replace(/\.(md|txt|prompt)$/i, '');
-  let description = '';
-  for (const line of fm.split('\n')) {
-    const m = /^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/.exec(line.trim());
-    if (!m) continue;
-    const key = m[1].toLowerCase();
-    const val = m[2].trim().replace(/^["']|["']$/g, '');
-    if (key === 'name' && val) name = val;
-    if (key === 'description' && val) description = val;
-  }
-  return { name, description, content: body || normalized.trim() };
-}
-
-interface ProviderPreset {
-  id: string;
-  name: string;
-  kind: 'openai_compat' | 'anthropic' | 'ollama';
-  base_url: string;
-  default_model: string;
-  subtitle: string;
-}
-
-const PROVIDER_PRESETS: ProviderPreset[] = [
-  {
-    id: 'gemini',
-    name: 'Google Gemini',
-    kind: 'openai_compat',
-    base_url: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    default_model: 'gemini-2.5-flash',
-    subtitle: 'OpenAI-compat · Gemini',
-  },
-  {
-    id: 'openai',
-    name: 'OpenAI',
-    kind: 'openai_compat',
-    base_url: 'https://api.openai.com/v1',
-    default_model: 'gpt-4.1-mini',
-    subtitle: 'GPT · API Key',
-  },
-  {
-    id: 'claude',
-    name: 'Anthropic Claude',
-    kind: 'anthropic',
-    base_url: 'https://api.anthropic.com',
-    default_model: 'claude-sonnet-4-5',
-    subtitle: 'Claude Messages API',
-  },
-  {
-    id: 'openrouter',
-    name: 'OpenRouter',
-    kind: 'openai_compat',
-    base_url: 'https://openrouter.ai/api/v1',
-    default_model: 'qwen/qwen3-coder:free',
-    subtitle: 'รวมหลายค่าย · API Key',
-  },
-  {
-    id: 'deepseek',
-    name: 'DeepSeek',
-    kind: 'openai_compat',
-    base_url: 'https://api.deepseek.com/v1',
-    default_model: 'deepseek-chat',
-    subtitle: 'DeepSeek API',
-  },
-  {
-    id: 'groq',
-    name: 'Groq',
-    kind: 'openai_compat',
-    base_url: 'https://api.groq.com/openai/v1',
-    default_model: 'llama-3.3-70b-versatile',
-    subtitle: 'Fast LPU · API Key',
-  },
-  {
-    id: 'nvidia',
-    name: 'NVIDIA NIM',
-    kind: 'openai_compat',
-    base_url: 'https://integrate.api.nvidia.com/v1',
-    default_model: 'meta/llama-3.3-70b-instruct',
-    subtitle: 'NVIDIA API',
-  },
-  {
-    id: 'ollama',
-    name: 'Ollama (Local)',
-    kind: 'ollama',
-    base_url: 'http://127.0.0.1:11434',
-    default_model: 'qwen2.5-coder:7b',
-    subtitle: 'โลคอล · ไม่ต้องใช้ Key',
-  },
-  {
-    id: 'lmstudio',
-    name: 'LM Studio (Local)',
-    kind: 'openai_compat',
-    base_url: 'http://127.0.0.1:1234/v1',
-    default_model: 'local-model',
-    subtitle: 'โลคอล · OpenAI-compat',
-  },
-  {
-    id: 'custom',
-    name: 'Custom Provider',
-    kind: 'openai_compat',
-    base_url: 'https://your-api.example.com/v1',
-    default_model: '',
-    subtitle: 'กำหนด Endpoint เอง (เช่น linkzy.ink/api/v1)',
-  },
-];
+type ProviderPreset = CatalogData['provider_presets'][number];
+type SkillTemplate = CatalogData['skill_templates'][number];
 
 interface SettingsModalProps {
   open: boolean;
   initialTab: SettingsTab;
   providers: ProviderConfig[];
   skills: SkillRecord[];
+  combos: ComboRecord[];
+  gatewayKeys: GatewayApiKeyPublic[];
+  gatewayStats: GatewayStatsSummary | null;
+  connectedTools: ConnectedToolView[];
+  catalog: CatalogData | null;
   settings: AppSettings;
   opencode: OpenCodeStatus;
+  cliAgents: CliAgentStatus[];
+  router9: Router9Status | null;
   serverPort: number;
   onClose: () => void;
   onProvidersChanged: (providers: ProviderConfig[]) => void;
   onSkillsChanged: (skills: SkillRecord[]) => void;
+  onCombosChanged: (combos: ComboRecord[]) => void;
+  onGatewayKeysChanged: (keys: GatewayApiKeyPublic[]) => void;
+  onGatewayStatsChanged: (stats: GatewayStatsSummary) => void;
+  onConnectedToolsChanged: (tools: ConnectedToolView[]) => void;
   onSettingsSaved: (settings: AppSettings) => void;
   onOpenCodeChanged: (oc: OpenCodeStatus) => void;
+  onCliAgentsChanged: (agents: CliAgentStatus[]) => void;
+  onRouter9Changed: (r9: Router9Status) => void;
 }
 
 export function SettingsModal({
@@ -216,14 +83,27 @@ export function SettingsModal({
   initialTab,
   providers,
   skills,
+  combos,
+  gatewayKeys,
+  gatewayStats,
+  connectedTools,
+  catalog,
   settings,
   opencode,
+  cliAgents,
+  router9,
   serverPort,
   onClose,
   onProvidersChanged,
   onSkillsChanged,
+  onCombosChanged,
+  onGatewayKeysChanged,
+  onGatewayStatsChanged,
+  onConnectedToolsChanged,
   onSettingsSaved,
   onOpenCodeChanged,
+  onCliAgentsChanged,
+  onRouter9Changed,
 }: SettingsModalProps) {
   const [tab, setTab] = React.useState<SettingsTab>(initialTab);
   const [draftSettings, setDraftSettings] = React.useState<AppSettings>(settings);
@@ -317,7 +197,10 @@ export function SettingsModal({
     }
     try {
       const raw = await file.text();
-      const parsed = parseSkillMarkdown(raw, file.name);
+      const parsed = await apiFetch<{ name: string; description: string; content: string }>(
+        '/api/skills/parse',
+        { method: 'POST', body: JSON.stringify({ raw, filename: file.name }) }
+      );
       setEditingSkillId(null);
       setSName(parsed.name);
       setSDesc(parsed.description);
@@ -418,6 +301,10 @@ export function SettingsModal({
     }
   };
 
+  // Login Hub state (must stay above early return to satisfy React Rules of Hooks)
+  const [loginBusy, setLoginBusy] = React.useState<string | null>(null);
+  const [r9FilterMode, setR9FilterMode] = React.useState<'all' | 'ryzex_matched'>('all');
+
   React.useEffect(() => {
     setTab(initialTab);
   }, [initialTab, open]);
@@ -425,6 +312,15 @@ export function SettingsModal({
   React.useEffect(() => {
     setDraftSettings(settings);
   }, [settings]);
+
+  React.useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -589,6 +485,143 @@ export function SettingsModal({
     }
   };
 
+  // Login Hub handlers (9Router Auto-Connect + OpenRouter 1-Click PKCE)
+
+  const handleRefreshLoginHub = async () => {
+    setLoginBusy('refresh');
+    setStatusNotice(null);
+    try {
+      const [cliRes, r9Res, provRes] = await Promise.all([
+        apiFetch<{ cli_agents: CliAgentStatus[] }>('/api/cli-agents/status'),
+        apiFetch<{ router9: Router9Status }>('/api/router9/status'),
+        apiFetch<{ providers: ProviderConfig[] }>('/api/providers'),
+      ]);
+      onCliAgentsChanged(cliRes.cli_agents || []);
+      onRouter9Changed(r9Res.router9);
+      onProvidersChanged(provRes.providers || []);
+      setStatusNotice('อัปเดตสถานะการเชื่อมต่อแล้ว');
+    } catch (e) {
+      setStatusNotice(`รีเฟรชสถานะไม่สำเร็จ: ${String(e)}`);
+    } finally {
+      setLoginBusy(null);
+    }
+  };
+
+  const handleOpenRouterOAuth = async () => {
+    setLoginBusy('openrouter_oauth');
+    setStatusNotice(null);
+    try {
+      const res = await apiFetch<{ message?: string }>('/api/oauth/openrouter/start', {
+        method: 'POST',
+      });
+      setStatusNotice(res.message || 'เปิดเบราว์เซอร์สำหรับล็อกอิน OpenRouter แล้ว — รอรับสิทธิ์อัตโนมัติ');
+    } catch (e) {
+      setStatusNotice(`เริ่มล็อกอิน OpenRouter ไม่สำเร็จ: ${String(e)}`);
+    } finally {
+      setLoginBusy(null);
+    }
+  };
+
+  const handleConnectRouter9Auto = async () => {
+    setLoginBusy('router9_connect');
+    setStatusNotice(null);
+    try {
+      const res = await apiFetch<{
+        synced_count: number;
+        providers: ProviderConfig[];
+        router9: Router9Status;
+      }>('/api/router9/connect', {
+        method: 'POST',
+        body: JSON.stringify({ filter_mode: r9FilterMode }),
+      });
+      onProvidersChanged(res.providers);
+      onRouter9Changed(res.router9);
+      setStatusNotice(`เชื่อม 9Router อัตโนมัติสำเร็จ (${res.synced_count} โมเดล/Combo) — เลือกใช้ในช่องโมเดลได้เลย`);
+    } catch (e) {
+      setStatusNotice(`เชื่อม 9Router ไม่สำเร็จ: ${String(e)}`);
+    } finally {
+      setLoginBusy(null);
+    }
+  };
+
+  const handleStopRouter9 = async () => {
+    setLoginBusy('router9_stop');
+    setStatusNotice(null);
+    try {
+      const res = await apiFetch<{ router9: Router9Status }>('/api/router9/stop', { method: 'POST' });
+      onRouter9Changed(res.router9);
+      setStatusNotice('หยุด 9Router แล้ว');
+    } catch (e) {
+      setStatusNotice(`หยุด 9Router ไม่สำเร็จ: ${String(e)}`);
+    } finally {
+      setLoginBusy(null);
+    }
+  };
+
+  const handleSyncRouter9 = async () => {
+    setLoginBusy('router9_sync');
+    setStatusNotice(null);
+    try {
+      const res = await apiFetch<{
+        synced_count: number;
+        providers: ProviderConfig[];
+        router9: Router9Status;
+      }>('/api/router9/sync', {
+        method: 'POST',
+        body: JSON.stringify({ filter_mode: r9FilterMode }),
+      });
+      onProvidersChanged(res.providers);
+      onRouter9Changed(res.router9);
+      setStatusNotice(`ซิงก์โมเดลจาก 9Router สำเร็จ (${res.synced_count} โมเดล) — เลือกใช้ใน Model Picker ได้เลย`);
+    } catch (e) {
+      setStatusNotice(`ซิงก์ 9Router ไม่สำเร็จ: ${String(e)}`);
+    } finally {
+      setLoginBusy(null);
+    }
+  };
+
+  const handlePruneRouter9 = async () => {
+    setLoginBusy('router9_prune');
+    setStatusNotice('กำลังเทสต์โมเดลใน 9Router ทั้งหมดและคัดตัวที่ตายออก (รอประมาณ 20–40 วินาที)...');
+    try {
+      const res = await apiFetch<{
+        result: {
+          tested_count: number;
+          alive_count: number;
+          rate_limited_count: number;
+          kept_count: number;
+          removed_count: number;
+        };
+        providers: ProviderConfig[];
+        router9: Router9Status;
+      }>('/api/router9/prune', {
+        method: 'POST',
+        body: JSON.stringify({ also_prune_9router_db: true }),
+      });
+      onProvidersChanged(res.providers);
+      onRouter9Changed(res.router9);
+      const r = res.result;
+      setStatusNotice(
+        `เทสต์ ${r.tested_count} โมเดลเสร็จ: เก็บที่ใช้ได้ ${r.kept_count} ตัว (ตอบสด ${r.alive_count} · ติด 429 ${r.rate_limited_count}) · ลบตัวที่พังออก ${r.removed_count} ตัว`
+      );
+    } catch (e) {
+      setStatusNotice(`เทสต์/คัดโมเดลไม่สำเร็จ: ${String(e)}`);
+    } finally {
+      setLoginBusy(null);
+    }
+  };
+
+  const handleOpenExternal = async (url: string) => {
+    try {
+      await apiFetch('/api/shell/open-url', {
+        method: 'POST',
+        body: JSON.stringify({ url }),
+      });
+    } catch {
+      window.open(url, '_blank');
+    }
+  };
+
   const handlePickWorkspace = async () => {
     try {
       const res = await apiFetch<{ path?: string | null }>('/api/shell/pick-folder', {
@@ -613,25 +646,30 @@ export function SettingsModal({
       >
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-3.5">
-          <div className="flex items-center gap-3">
-            <h2 className="text-base font-semibold text-[var(--text)]">ตั้งค่าระบบ</h2>
-            <SegmentedControl
-              ariaLabel="Settings tabs"
-              value={tab}
-              onChange={setTab}
-              options={[
-                { value: 'providers', label: 'ผู้ให้บริการ AI', icon: <KeyRound className="size-3.5" /> },
-                { value: 'prompt', label: 'System Prompt', icon: <FileText className="size-3.5" /> },
-                { value: 'skills', label: `Skills (${skills.filter((s) => s.enabled).length})`, icon: <Sparkles className="size-3.5" /> },
-                { value: 'opencode', label: 'OpenCode', icon: <Terminal className="size-3.5" /> },
-                { value: 'roblox', label: 'Roblox & หน้าตา', icon: <Sliders className="size-3.5" /> },
-              ]}
-            />
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <h2 className="shrink-0 text-base font-semibold text-[var(--text)]">ตั้งค่าระบบ</h2>
+            <div className="min-w-0 flex-1">
+              <SegmentedControl
+                ariaLabel="Settings tabs"
+                value={tab}
+                onChange={setTab}
+                options={[
+                  { value: 'login', label: 'ล็อกอิน AI', icon: <LogIn className="size-3.5" /> },
+                  { value: 'gateway', label: 'Router 1:1', icon: <Activity className="size-3.5" /> },
+                  { value: 'providers', label: 'API Key', icon: <KeyRound className="size-3.5" /> },
+                  { value: 'prompt', label: 'Prompt', icon: <FileText className="size-3.5" /> },
+                  { value: 'skills', label: `Skills (${skills.filter((s) => s.enabled).length})`, icon: <Sparkles className="size-3.5" /> },
+                  { value: 'opencode', label: 'OpenCode', icon: <Terminal className="size-3.5" /> },
+                  { value: 'roblox', label: 'Roblox', icon: <Sliders className="size-3.5" /> },
+                ]}
+              />
+            </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="grid size-8 place-items-center rounded-lg text-[var(--muted)] hover:bg-[var(--panel-subtle)] hover:text-[var(--text)]"
+            aria-label="ปิดหน้าต่างตั้งค่า"
+            className="grid size-8 shrink-0 place-items-center rounded-lg text-[var(--muted)] hover:bg-[var(--panel-subtle)] hover:text-[var(--text)]"
           >
             <X className="size-4" />
           </button>
@@ -648,6 +686,300 @@ export function SettingsModal({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5">
+          {tab === 'gateway' && (
+            <GatewayPanel
+              serverPort={serverPort}
+              settings={draftSettings}
+              providers={providers}
+              cliAgents={cliAgents}
+              combos={combos}
+              gatewayKeys={gatewayKeys}
+              stats={gatewayStats}
+              tools={connectedTools}
+              onCombosChanged={onCombosChanged}
+              onKeysChanged={onGatewayKeysChanged}
+              onStatsChanged={onGatewayStatsChanged}
+              onToolsChanged={onConnectedToolsChanged}
+              onSettingsSaved={(s) => {
+                setDraftSettings(s);
+                onSettingsSaved(s);
+              }}
+              onNotice={(m) => setStatusNotice(m)}
+            />
+          )}
+
+          {tab === 'login' && (() => {
+            const router9Prov = providers.find((p) => p.id === 'router9');
+            const syncedModels = router9Prov?.models || [];
+            const isConnected = Boolean(
+              router9?.running && (syncedModels.length > 0 || router9?.synced)
+            );
+            const displayCount = syncedModels.length || router9?.synced_count || 0;
+            const comboList = router9?.combos || [];
+            return (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[var(--text)]">
+                      ล็อกอิน AI (เชื่อมต่ออัตโนมัติ)
+                    </h3>
+                    <p className="mt-0.5 text-[11.5px] text-[var(--faint)]">
+                      เชื่อมบัญชีทั้งหมดจาก 9Router เข้า Ryzex ให้อัตโนมัติในคลิกเดียว หรือล็อกอิน OpenRouter ผ่านเบราว์เซอร์
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={loginBusy !== null}
+                    onClick={() => void handleRefreshLoginHub()}
+                  >
+                    {loginBusy === 'refresh' ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="size-3.5" />
+                    )}
+                    <span>รีเฟรชสถานะ</span>
+                  </Button>
+                </div>
+
+                {/* 1. Primary: 9Router Auto-Connect */}
+                <div className="rounded-2xl border border-sky-500/35 bg-sky-500/[0.05] p-4 space-y-3.5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-[var(--text)]">
+                        <PlugZap className="size-4 text-sky-400" />
+                        <span>9Router Auto-Connect</span>
+                        <span
+                          className={cn(
+                            'rounded-full px-2.5 py-0.5 text-[11px] font-medium',
+                            isConnected
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : router9?.running
+                              ? 'bg-sky-500/15 text-sky-300'
+                              : router9?.installed
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : 'bg-zinc-500/15 text-[var(--faint)]'
+                          )}
+                        >
+                          {isConnected
+                            ? `เชื่อมแล้ว · ${displayCount} โมเดล`
+                            : router9?.running
+                            ? `ออนไลน์ · ${router9.models.length} โมเดล`
+                            : router9?.installed
+                            ? 'พบในเครื่อง · พร้อมเชื่อมอัตโนมัติ'
+                            : 'ยังไม่พบในเครื่อง'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[12px] text-[var(--muted)]">
+                        เปิด 9Router (<span className="font-mono text-[var(--text)]">127.0.0.1:20128</span>) แล้วดึงบัญชี / Combo ที่ล็อกอินไว้ใน 9Router เข้ามาใช้งานกับแชทและ Roblox DEX Tools อัตโนมัติทันที
+                      </p>
+                      {router9?.error && !router9.running && (
+                        <div className="mt-1.5 text-[11px] text-amber-300/90">{router9.error}</div>
+                      )}
+                    </div>
+
+                    <Button
+                      size="md"
+                      variant="primary"
+                      disabled={loginBusy !== null || (!router9?.installed && !router9?.running)}
+                      onClick={() => void handleConnectRouter9Auto()}
+                    >
+                      {loginBusy === 'router9_connect' ? (
+                        <Loader2 className="size-4 animate-spin" />
+                      ) : (
+                        <PlugZap className="size-4" />
+                      )}
+                      <span>{isConnected ? 'ซิงก์ & เชื่อมใหม่อัตโนมัติ' : 'เชื่อม 9Router อัตโนมัติ'}</span>
+                    </Button>
+                  </div>
+
+                  {!router9?.installed && !router9?.running && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line-strong)] bg-[var(--bg)] px-3 py-2 text-xs">
+                      <span className="text-[var(--muted)]">
+                        ติดตั้งครั้งเดียวผ่าน Terminal: <code className="font-mono text-sky-300">npm i -g 9router</code>
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          void copyText('npm i -g 9router').then(() =>
+                            setStatusNotice('คัดลอกคำสั่ง npm i -g 9router แล้ว')
+                          )
+                        }
+                      >
+                        <Copy className="size-3.5" />
+                        <span>คัดลอกคำสั่ง</span>
+                      </Button>
+                    </div>
+                  )}
+
+                  {syncedModels.length > 0 && (
+                    <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)]/70 p-2.5 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
+                        <span>
+                          พร้อมใช้ในช่องเลือกโมเดล ({syncedModels.length} รายการ
+                          {comboList.length > 0 ? ` · Combo ${comboList.length} ชุด` : ''})
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {syncedModels.slice(0, 8).map((m) => (
+                          <span
+                            key={m}
+                            className="rounded-md border border-[var(--line-strong)] bg-[var(--card)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text)]"
+                          >
+                            {m}
+                          </span>
+                        ))}
+                        {syncedModels.length > 8 && (
+                          <span className="px-1.5 py-0.5 text-[10.5px] text-[var(--faint)]">
+                            +{syncedModels.length - 8} โมเดล
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-sky-500/20 pt-3">
+                    <div className="flex flex-wrap items-center gap-4">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--muted)]">
+                        <input
+                          type="checkbox"
+                          checked={draftSettings.auto_connect_router9 !== false}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            const next = {
+                              ...draftSettings,
+                              auto_connect_router9: checked,
+                              auto_start_router9: checked,
+                            };
+                            setDraftSettings(next);
+                            void apiFetch<{ settings: AppSettings }>('/api/settings', {
+                              method: 'PATCH',
+                              body: JSON.stringify(next),
+                            }).then((res) => {
+                              onSettingsSaved(res.settings);
+                              setStatusNotice(
+                                checked
+                                  ? 'เปิดเชื่อม 9Router อัตโนมัติตอนเปิดโปรแกรมแล้ว'
+                                  : 'ปิดเชื่อม 9Router อัตโนมัติตอนเปิดโปรแกรมแล้ว'
+                              );
+                            });
+                          }}
+                          className="rounded border-[var(--line-strong)]"
+                        />
+                        <span>เชื่อม 9Router อัตโนมัติตอนเปิดโปรแกรม</span>
+                      </label>
+
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] text-[var(--faint)]">แสดงโมเดล:</span>
+                        <SegmentedControl
+                          ariaLabel="9Router model filter"
+                          value={r9FilterMode}
+                          onChange={setR9FilterMode}
+                          options={[
+                            { value: 'all', label: 'ทั้งหมด (รวม Combo)' },
+                            { value: 'ryzex_matched', label: 'เฉพาะค่ายหลัก' },
+                          ]}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {router9?.running && router9?.managed && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={loginBusy !== null}
+                          onClick={() => void handleStopRouter9()}
+                        >
+                          <Square className="size-3.5" />
+                          <span>หยุด 9Router</span>
+                        </Button>
+                      )}
+
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() =>
+                          void handleOpenExternal(
+                            router9?.running
+                              ? router9.dashboard_url
+                              : 'https://github.com/decolua/9router'
+                          )
+                        }
+                      >
+                        <ExternalLink className="size-3.5" />
+                        <span>{router9?.running ? 'เปิดหน้า Login 9Router' : 'วิธีตั้งค่า 9Router'}</span>
+                      </Button>
+
+                      {router9?.running && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={loginBusy !== null}
+                            onClick={() => void handlePruneRouter9()}
+                            title="ยิงเทสต์โมเดลจริงแล้วลบตัวที่ใช้งานไม่ได้ออกจาก Ryzex และ 9Router"
+                          >
+                            {loginBusy === 'router9_prune' ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="size-3.5 text-rose-300" />
+                            )}
+                            <span>เทสต์ &amp; ลบตัวพังออก</span>
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="accent"
+                            disabled={loginBusy !== null}
+                            onClick={() => void handleSyncRouter9()}
+                          >
+                            {loginBusy === 'router9_sync' ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="size-3.5" />
+                            )}
+                            <span>ซิงก์โมเดล</span>
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 2. Secondary: OpenRouter Official 1-Click PKCE OAuth */}
+                <div className="rounded-2xl border border-[var(--line-strong)] bg-[var(--card)] p-4 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text)]">
+                      <span>OpenRouter — ล็อกอินผ่านเบราว์เซอร์ 1-Click (PKCE OAuth)</span>
+                      {providers.some((p) => p.id === 'openrouter_oauth') && (
+                        <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] text-emerald-300">
+                          เชื่อมต่อแล้ว
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-[11.5px] text-[var(--faint)]">
+                      ใช้กรณีต้องการล็อกอิน OpenRouter โดยตรงผ่านเบราว์เซอร์ ไม่ต้องวาง Key เอง
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={loginBusy !== null}
+                    onClick={() => void handleOpenRouterOAuth()}
+                  >
+                    {loginBusy === 'openrouter_oauth' ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <LogIn className="size-3.5" />
+                    )}
+                    <span>ล็อกอิน OpenRouter</span>
+                  </Button>
+                </div>
+              </div>
+            );
+          })()}
+
           {tab === 'providers' && (
             <div className="space-y-5">
               {/* Presets grid (1:1 ryzex-desktop style) */}
@@ -656,7 +988,7 @@ export function SettingsModal({
                   เลือกเทมเพลตผู้ให้บริการด่วน (หรือกำหนด Custom เอง)
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-5">
-                  {PROVIDER_PRESETS.map((preset) => (
+                  {(catalog?.provider_presets || []).map((preset) => (
                     <button
                       key={preset.id}
                       type="button"
@@ -987,7 +1319,7 @@ export function SettingsModal({
                   </div>
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  {SKILL_TEMPLATES.map((tpl) => (
+                  {(catalog?.skill_templates || []).map((tpl) => (
                     <button
                       key={tpl.id}
                       type="button"

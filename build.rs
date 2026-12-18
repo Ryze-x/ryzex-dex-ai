@@ -15,6 +15,10 @@ fn main() {
     }
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=assets/app.rc");
+        println!("cargo:rerun-if-changed=assets/icon.ico");
+        compile_windows_icon_resource();
+
         if copy_webview2_loader() {
             println!("cargo:rustc-cfg=has_embedded_webview2_loader");
             match env::var("CARGO_CFG_TARGET_ENV").as_deref() {
@@ -27,6 +31,54 @@ fn main() {
                     println!("cargo:rustc-link-arg=-Wl,--delayload=WebView2Loader.dll");
                 }
                 _ => {}
+            }
+        }
+    }
+}
+
+fn compile_windows_icon_resource() {
+    let rc_path = Path::new("assets/app.rc");
+    let ico_path = Path::new("assets/icon.ico");
+    if !rc_path.is_file() || !ico_path.is_file() {
+        return;
+    }
+    let Ok(out_dir) = env::var("OUT_DIR") else {
+        return;
+    };
+    let out_res = PathBuf::from(&out_dir).join("ryzex_app_res.o");
+
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_env == "gnu" {
+        for tool in ["x86_64-w64-mingw32-windres", "windres"] {
+            if let Ok(status) = std::process::Command::new(tool)
+                .args(["-O", "coff", "-I", "assets", "-i"])
+                .arg(rc_path)
+                .arg("-o")
+                .arg(&out_res)
+                .status()
+            {
+                if status.success() && out_res.is_file() {
+                    println!("cargo:rustc-link-arg-bin=ryzex-dex-ai={}", out_res.display());
+                    return;
+                }
+            }
+        }
+    } else if target_env == "msvc" {
+        for tool in ["llvm-rc", "rc"] {
+            let out_msvc_res = PathBuf::from(&out_dir).join("ryzex_app_res.res");
+            if let Ok(status) = std::process::Command::new(tool)
+                .args(["/I", "assets", "/FO"])
+                .arg(&out_msvc_res)
+                .arg(rc_path)
+                .status()
+            {
+                if status.success() && out_msvc_res.is_file() {
+                    println!(
+                        "cargo:rustc-link-arg-bin=ryzex-dex-ai={}",
+                        out_msvc_res.display()
+                    );
+                    return;
+                }
             }
         }
     }

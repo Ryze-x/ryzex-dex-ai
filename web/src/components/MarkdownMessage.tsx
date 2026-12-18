@@ -1,5 +1,60 @@
 import * as React from 'react';
+import { ArrowUpRight } from 'lucide-react';
 import { CodeBlock, cn } from '../framework/primitives';
+
+export interface MessageActionChip {
+  label: string;
+  prompt: string;
+}
+
+export function extractActionChips(source: string): {
+  cleanedContent: string;
+  actions: MessageActionChip[];
+} {
+  const actions: MessageActionChip[] = [];
+  const seen = new Set<string>();
+  let inFence = false;
+  const keptLines: string[] = [];
+
+  for (const line of (source || '').replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      keptLines.push(line);
+      continue;
+    }
+    if (!inFence) {
+      let matchedOnLine = false;
+      let stripped = line.replace(/\[\[action:([^|\]]+)\|([^\]]+)\]\]/g, (_m, rawLabel, rawPrompt) => {
+        matchedOnLine = true;
+        const label = String(rawLabel || '').trim();
+        const prompt = String(rawPrompt || '').trim();
+        if (label && prompt && !seen.has(prompt)) {
+          seen.add(prompt);
+          actions.push({ label, prompt });
+        }
+        return '';
+      });
+      // Hide incomplete trailing `[[action:...` while streaming
+      const partialIdx = stripped.indexOf('[[action:');
+      if (partialIdx !== -1) {
+        matchedOnLine = true;
+        stripped = stripped.slice(0, partialIdx);
+      }
+      if (matchedOnLine && stripped.replace(/^[-*\s]+/, '') === '') {
+        continue;
+      }
+      keptLines.push(stripped);
+      continue;
+    }
+    keptLines.push(line);
+  }
+
+  return {
+    cleanedContent: keptLines.join('\n').trimEnd(),
+    actions: actions.slice(0, 6),
+  };
+}
 
 type ParsedBlock =
   | { type: 'heading'; level: 1 | 2 | 3; text: string }
@@ -178,14 +233,24 @@ export function MarkdownMessage({
   content,
   canRunLua = false,
   onRunLua,
+  hasWorkspace = false,
+  onSaveFile,
+  onActionClick,
   className,
 }: {
   content: string;
   canRunLua?: boolean;
   onRunLua?: (code: string, filename: string) => void;
+  hasWorkspace?: boolean;
+  onSaveFile?: (code: string, filename: string, mode: 'workspace' | 'save_as') => void;
+  onActionClick?: (prompt: string) => void;
   className?: string;
 }) {
-  const blocks = React.useMemo(() => parseBlocks(content || ''), [content]);
+  const { cleanedContent, actions } = React.useMemo(
+    () => extractActionChips(content || ''),
+    [content]
+  );
+  const blocks = React.useMemo(() => parseBlocks(cleanedContent), [cleanedContent]);
 
   return (
     <div className={cn('space-y-3 text-[0.92rem] leading-[1.6] text-zinc-900 dark:text-zinc-100', className)}>
@@ -219,6 +284,8 @@ export function MarkdownMessage({
                 language={block.language}
                 canRun={canRunLua}
                 onRun={onRunLua}
+                hasWorkspace={hasWorkspace}
+                onSaveFile={onSaveFile}
               />
             );
           case 'table':
@@ -291,6 +358,22 @@ export function MarkdownMessage({
             );
         }
       })}
+      {actions.length > 0 && onActionClick && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-zinc-200/70 pt-2.5 dark:border-white/[0.08]">
+          {actions.map((act) => (
+            <button
+              key={`${act.label}:${act.prompt}`}
+              type="button"
+              onClick={() => onActionClick(act.prompt)}
+              title={act.prompt}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-300 transition-colors hover:border-sky-400/55 hover:bg-sky-500/20 hover:text-white"
+            >
+              <span>{act.label}</span>
+              <ArrowUpRight className="size-3.5 shrink-0 opacity-80" />
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
